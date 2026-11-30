@@ -18,12 +18,14 @@
 #
 # Зависимостей нет: стандартная библиотека Python 3.12.
 
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 STATE_DIR = os.environ.get("UPDATES_STATE_DIR", "/var/lib/vps-dev/updates")
 OVERRIDES = os.environ.get("UPDATES_OVERRIDES_FILE", "/var/lib/vps-dev/versions.yml")
@@ -97,14 +99,13 @@ def write_overrides(values):
     os.replace(tmp, OVERRIDES)
 
 
-def repo_defaults(names):
+def repo_defaults(repo, names):
     """Что записано в репозитории: действует, пока машину не обновляли.
     Ищем построчно — то же делает страница, и это дешевле, чем поднимать
     Ansible ради двух строк."""
     out = {}
     wanted = re.compile(r"^\s*(" + "|".join(re.escape(n) for n in names) + r")\s*:\s*(.+?)\s*$")
-    for root in (os.path.join(REPO_DIR, "ansible", "roles"),
-                 os.path.join(REPO_DIR, "ansible", "inventory")):
+    for root in (repo / "ansible/roles", repo / "ansible/inventory"):
         for dirpath, _dirs, files in os.walk(root):
             for name in files:
                 if not name.endswith((".yml", ".yaml")):
@@ -142,13 +143,29 @@ def run(argv, out, cwd=None, env=None):
 
 
 def do_update(job, svc, out):
+    repo = Path(REPO_DIR).resolve()
+    # Тот же flock, что в scripts/lib.sh. Замок может появиться до первого pull.
+    lock_path = repo.with_name(f"{repo.name}.lock")
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW
+    with os.fdopen(os.open(lock_path, flags, 0o644), "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if repo.with_name(f"{repo.name}.incomplete").exists():
+            out.write("Доставка снимка Ansible прервалась. Сначала повторите штатную выкатку.\n")
+            return 1
+        if not (repo / "ansible/site.yml").is_file() or not (repo / "servers.yml").is_file():
+            out.write("Снимок Ansible отсутствует. Сначала пришлите его штатной выкаткой.\n")
+            return 1
+        return apply_update(job, svc, out, repo)
+
+
+def apply_update(job, svc, out, repo):
     var, value = svc["var"], job["version"]
     if svc.get("image"):
         # У образов в переменной лежит `имя:тег`, а на странице — только тег.
         value = svc["image"].replace("{tag}", job["version"])
 
     chosen = overrides()
-    defaults = repo_defaults([var])
+    defaults = repo_defaults(repo, [var])
     before = chosen.get(var) or defaults.get(var, "")
     out.write(f"Служба: {svc['name']}\nБыло: {before or '—'}\nСтавим: {value}\n\n")
 
@@ -166,7 +183,7 @@ def do_update(job, svc, out):
                 "-i", "../servers.yml", "-i", "inventory", "-c", "local",
                 "site.yml", "--tags", ",".join(svc["tags"]),
                 "-e", "dev_pull_mode=true"],
-               out, cwd=os.path.join(REPO_DIR, "ansible"), env=env)
+               out, cwd=repo / "ansible", env=env)
     if code != 0:
         out.write("\nВыкатка не прошла. Версия в файле осталась выбранной: "
                   "почините причину и повторите, либо вернитесь на прежнюю версию кнопкой.\n")

@@ -1,0 +1,56 @@
+#!/usr/bin/python3
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+{% macro json_value(value) -%}
+json.loads({{ value | to_json | to_json }})
+{%- endmacro %}
+sha = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_SHA', default='unknown')) }}
+ref = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_REF', default='unknown')) }}
+state = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_STATE', default='unknown')) }}
+host_keys = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_HOST_KEYS', default='unknown')) }}
+prompt = Path({{ json_value(style_file) }})
+marker = {{ json_value(style_work_marker) }}
+expected = {
+    prompt: "{{ lookup('ansible.builtin.template', 'prompt-work.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/master.md') }}): "{{ lookup('ansible.builtin.template', 'work-master.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/review.md') }}): "{{ lookup('ansible.builtin.template', 'work-review.md.j2') | hash('sha256') }}",
+{% if style_claude_agents is defined and not (style_claude_agents.skipped | default(false)) %}
+    Path({{ json_value(style_claude_agents_dir ~ '/reviewer.md') }}): "{{ lookup('ansible.builtin.template', 'agent-reviewer.md.j2') | hash('sha256') }}",
+{% endif %}
+}
+
+
+def work_block(data):
+    lines = data.splitlines(keepends=True)
+    begin, end = [(marker.replace("{mark}", mark) + "\n").encode() for mark in ("BEGIN", "END")]
+    if lines.count(begin) != 1 or lines.count(end) != 1 or lines.index(begin) >= lines.index(end):
+        raise ValueError("нарушены маркеры блока")
+    return b"".join(lines[lines.index(begin) + 1:lines.index(end)])
+
+
+parser = argparse.ArgumentParser(description="Сверка установленных правил работы")
+parser.add_argument("expected_sha", nargs="?", help="ожидаемый полный Git SHA чистой копии")
+args = parser.parse_args()
+print(f"Источник Ansible — {ref} {sha} ({state})")
+print(f"Файл подключения ansible/known_hosts — {host_keys}")
+ok = args.expected_sha is None or (state == "clean" and sha == args.expected_sha)
+if not ok:
+    print("Источник отличается от ожидаемой чистой редакции")
+
+for path, digest in expected.items():
+    try:
+        data = path.read_bytes()
+        if path == prompt:
+            data = work_block(data)
+        status = "совпадает" if hashlib.sha256(data).hexdigest() == digest else "содержимое отличается"
+    except OSError:
+        status = "файл недоступен"
+    except ValueError as error:
+        status = str(error)
+    print(f"{path.name} — {status}")
+    ok = ok and status == "совпадает"
+
+raise SystemExit(0 if ok else 1)

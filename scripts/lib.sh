@@ -239,12 +239,36 @@ secrets_env_lines() {
 # вместо 1,5, а вывод идёт в тот же журнал — GitHub остаётся кнопкой
 # и местом, где читают ошибки.
 #
-# Секреты доезжают файлом на tmpfs (/dev/shm) с правами 0600, через stdin
-# SSH, и стираются до запуска playbook: в аргументах команды и в `ps`
-# их нет. Тем же файлом едет открытая половина ключа обвязки — она
+# Секреты доезжают через stdin SSH: в аргументах команды, в `ps`
+# и на диске их нет. Тем же потоком едет открытая половина ключа обвязки — она
 # и так публична, а роль base по ней проверяет, что не стирает наш ключ.
 # Относительно домашнего каталога dev на машине — и для rsync, и для cd.
 readonly PULL_SRC='.vps-dev/src'
+readonly PULL_LOCK="${PULL_SRC}.lock"
+readonly PULL_INCOMPLETE="${PULL_SRC}.incomplete"
+
+set_source_revision() {
+    local toplevel changes host_keys
+    VPS_DEV_SOURCE_SHA=unknown
+    VPS_DEV_SOURCE_REF=unknown
+    VPS_DEV_SOURCE_STATE=unknown
+    VPS_DEV_SOURCE_HOST_KEYS=unknown
+    if toplevel="$(git -C "$ROOT_DIR" rev-parse --show-toplevel 2>/dev/null)" &&
+        [[ "$toplevel" -ef "$ROOT_DIR" ]]; then
+        VPS_DEV_SOURCE_SHA="$(git -C "$ROOT_DIR" rev-parse --verify HEAD 2>/dev/null)" || VPS_DEV_SOURCE_SHA=unknown
+        VPS_DEV_SOURCE_REF="$(git -C "$ROOT_DIR" symbolic-ref --quiet HEAD 2>/dev/null)" || VPS_DEV_SOURCE_REF="$VPS_DEV_SOURCE_SHA"
+        # ensure_known_host обновляет транспортный файл, pull его не доставляет.
+        if [ "$VPS_DEV_SOURCE_SHA" != unknown ] &&
+            changes="$(git --no-optional-locks -C "$ROOT_DIR" status --porcelain --untracked-files=normal -- . ':(exclude,top)ansible/known_hosts')" &&
+            host_keys="$(git --no-optional-locks -C "$ROOT_DIR" status --porcelain --untracked-files=normal -- ansible/known_hosts)"; then
+            VPS_DEV_SOURCE_STATE=clean
+            [ -z "$changes" ] || VPS_DEV_SOURCE_STATE=dirty
+            VPS_DEV_SOURCE_HOST_KEYS=unchanged
+            [ -z "$host_keys" ] || VPS_DEV_SOURCE_HOST_KEYS=modified
+        fi
+    fi
+    export VPS_DEV_SOURCE_SHA VPS_DEV_SOURCE_REF VPS_DEV_SOURCE_STATE VPS_DEV_SOURCE_HOST_KEYS
+}
 
 ssh_opts() {
     printf '%s' "-o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS} -i ${SSH_KEY}"
@@ -258,20 +282,29 @@ remote_has_ansible() {
 }
 
 # ansible_pull_run ИМЯ АДРЕС [аргументы ansible-playbook…]
-ansible_pull_run() {
+ansible_pull_run() (
     local name="$1" addr="$2"; shift 2
     require_ssh_key
     local opts; opts="$(ssh_opts)"
+    local pubkey
+    pubkey="$(ssh-keygen -y -f "$SSH_KEY")" || die "Не смог получить открытый ключ SSH"
+    [ -n "$pubkey" ] || die "ssh-keygen вернул пустой открытый ключ SSH"
+
+    local stamp_dir receipt receiver marker
+    stamp_dir="$(mktemp -d)" || die "Не смог создать метку снимка"
+    trap 'rmdir "$stamp_dir"' EXIT
+    receipt="${stamp_dir##*/}"
+    marker="${PULL_SRC}/ansible/.source-id"
+    # Читатели видят оборванную доставку и после освобождения замка.
+    printf -v receiver 'mkdir -p .vps-dev && flock %s sh -c %q sh' "$PULL_LOCK" \
+        "touch $PULL_INCOMPLETE && rm -f $marker && rsync \"\$@\" &&
+        printf '%s\n' $(printf '%q' "$receipt") > $marker && rm -f $PULL_INCOMPLETE"
 
     say "${name}: Ansible на самой машине — присылаю репозиторий"
-    # shellcheck disable=SC2086  # флаги должны разбиться на слова
-    rsync -az --mkpath --delete --exclude .facts --exclude .ansible --exclude known_hosts \
-        -e "ssh ${opts}" \
+    rsync -az --checksum --mkpath --delete --exclude .facts --exclude .ansible --exclude known_hosts \
+        -e "ssh ${opts}" --rsync-path="$receiver" \
         "${ROOT_DIR}/ansible" "${ROOT_DIR}/servers.yml" "dev@${addr}:${PULL_SRC}/" \
         || die "Не смог прислать репозиторий на ${name}"
-
-    local pubkey; pubkey="$(ssh-keygen -y -f "$SSH_KEY")"
-    local env_remote="/dev/shm/vps-dev-$$.env"
 
     # Аргументы playbook — в одну строку, каждый экранирован для удалённой
     # оболочки: имена машин, метки и -e без пробелов, но %q не даст
@@ -281,23 +314,29 @@ ansible_pull_run() {
         args+=" $(printf '%q' "$a")"
     done
 
-    # Открытая половина ключа — тем же файлом окружения: в ней пробел,
-    # а через аргументы удалённой команды он не переживает двух оболочек.
-    # shellcheck disable=SC2086,SC2029  # флаги должны разбиться на слова; подстановки — намеренно здесь
-    { secrets_env_lines shell; printf 'DEV_CONTROL_PUBKEY=%q\n' "$pubkey"; } \
-        | ssh $opts "dev@${addr}" "umask 077; cat > ${env_remote}" \
-        || die "Не смог передать секреты на ${name}"
-
-    # Файл окружения читается и тут же стирается — до запуска playbook.
-    # shellcheck disable=SC2086,SC2029  # флаги должны разбиться на слова; подстановки — намеренно здесь
-    ssh $opts "dev@${addr}" "set -a; . ${env_remote}; set +a; rm -f ${env_remote};
+    # Между rsync и playbook другой запуск мог прислать снимок. Держим
+    # тот же замок от проверки метки до выхода из playbook.
+    local run
+    run="
         cd ${PULL_SRC}/ansible &&
+        test \"\$(cat .source-id 2>/dev/null)\" = $(printf '%q' "$receipt") ||
+            { echo 'Снимок Ansible заменён другой доставкой. Повторите запуск.' >&2; exit 1; }
         ANSIBLE_CONFIG=ansible.cfg \
         ANSIBLE_LOCAL_TEMP=\$HOME/.ansible/local-tmp \
         ANSIBLE_COLLECTIONS_PATH=/usr/share/ansible/collections \
         ANSIBLE_FORCE_COLOR=1 \
         /usr/local/bin/ansible-playbook -i ../servers.yml -i inventory -c local site.yml${args}"
-}
+    # Команда идёт последней: оборванный поток не запускает playbook.
+    # shellcheck disable=SC2086  # флаги должны разбиться на слова
+    {
+        printf 'set -a\n'
+        secrets_env_lines shell || exit 1
+        printf 'DEV_CONTROL_PUBKEY=%q\n' "$pubkey"
+        printf 'VPS_DEV_SOURCE_SHA=%q\nVPS_DEV_SOURCE_REF=%q\nVPS_DEV_SOURCE_STATE=%q\nVPS_DEV_SOURCE_HOST_KEYS=%q\n' \
+            "$VPS_DEV_SOURCE_SHA" "$VPS_DEV_SOURCE_REF" "$VPS_DEV_SOURCE_STATE" "$VPS_DEV_SOURCE_HOST_KEYS"
+        printf 'set +a\nexec flock %s bash -c %q\n' "$PULL_LOCK" "$run"
+    } | ssh -T $opts "dev@${addr}" 'bash -e -s'
+)
 
 # --- Запуск Ansible в контейнере ---------------------------------------------
 #
@@ -346,6 +385,8 @@ ansible_run() {
         -e HOME=/tmp \
         -e ANSIBLE_CONFIG=/work/ansible.cfg \
         -e ANSIBLE_FORCE_COLOR=1 \
+        -e VPS_DEV_SOURCE_SHA -e VPS_DEV_SOURCE_REF -e VPS_DEV_SOURCE_STATE \
+        -e VPS_DEV_SOURCE_HOST_KEYS \
         "$ANSIBLE_IMAGE" "$@"
     local rc=$?
     cleanup_ansible_env

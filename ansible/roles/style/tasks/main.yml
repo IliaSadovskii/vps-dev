@@ -68,7 +68,7 @@
   # «Эта машина» ниже.
   ansible.builtin.blockinfile:
     path: "{{ style_file }}"
-    marker: "<!-- ─────── vps-dev: как работать, пишет выкатка ─────── {mark} -->"
+    marker: "{{ style_work_marker }}"
     block: "{{ lookup('template', 'prompt-work.md.j2') }}"
     insertbefore: BOF
     owner: "{{ style_user }}"
@@ -187,7 +187,7 @@
   # После «Каталоги CLI»: ~/.claude уже есть и принадлежит style_user.
   # Права не задаём: каталог мог завести сам Claude Code или человек.
   ansible.builtin.file:
-    path: "/home/{{ style_user }}/.claude/agents"
+    path: "{{ style_claude_agents_dir }}"
     state: directory
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
@@ -202,13 +202,22 @@
   # 2026-11-24; на машине 2.1.326).
   ansible.builtin.template:
     src: "agent-{{ item }}.md.j2"
-    dest: "/home/{{ style_user }}/.claude/agents/{{ item }}.md"
+    dest: "{{ style_claude_agents_dir }}/{{ item }}.md"
     # Правка владельца в файле с тем же именем не пропадает без следа.
     backup: true
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
   loop: [reviewer, researcher]
+  register: style_claude_agents
+
+- name: Сохранить источник и контрольные суммы правил работы
+  ansible.builtin.template:
+    src: check-work-style.j2
+    dest: "{{ style_work_dir }}/check"
+    owner: "{{ style_user }}"
+    group: "{{ style_user }}"
+    mode: '0755'
 
 - name: Есть ли settings.json Claude Code
   ansible.builtin.stat:

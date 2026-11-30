@@ -85,6 +85,9 @@ run_one() (
     # Настроенная машина в частной сети, и Ansible на ней уже стоит —
     # прогон на месте (см. lib.sh, ansible_pull_run). Иначе — по SSH:
     # свежая машина, машина вне сети, или Ansible ещё не поставлен.
+    set_source_revision
+    say "Источник Ansible: ${VPS_DEV_SOURCE_REF} ${VPS_DEV_SOURCE_SHA} (${VPS_DEV_SOURCE_STATE})"
+    say "Файл подключения ansible/known_hosts: ${VPS_DEV_SOURCE_HOST_KEYS}"
     if [ "$state" = "known" ] && [ "$in_tailnet" = "true" ] && remote_has_ansible "$addr"; then
         # shellcheck disable=SC2086  # флаги должны разбиться на слова
         ansible_pull_run "$name" "$addr" --limit "$name" \
