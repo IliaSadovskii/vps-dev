@@ -286,6 +286,9 @@ ansible_pull_run() (
     local name="$1" addr="$2"; shift 2
     require_ssh_key
     local opts; opts="$(ssh_opts)"
+    local pubkey
+    pubkey="$(ssh-keygen -y -f "$SSH_KEY")" || die "Не смог получить открытый ключ SSH"
+    [ -n "$pubkey" ] || die "ssh-keygen вернул пустой открытый ключ SSH"
 
     local stamp_dir receipt receiver marker
     stamp_dir="$(mktemp -d)" || die "Не смог создать метку снимка"
@@ -302,8 +305,6 @@ ansible_pull_run() (
         -e "ssh ${opts}" --rsync-path="$receiver" \
         "${ROOT_DIR}/ansible" "${ROOT_DIR}/servers.yml" "dev@${addr}:${PULL_SRC}/" \
         || die "Не смог прислать репозиторий на ${name}"
-
-    local pubkey; pubkey="$(ssh-keygen -y -f "$SSH_KEY")"
 
     # Аргументы playbook — в одну строку, каждый экранирован для удалённой
     # оболочки: имена машин, метки и -e без пробелов, но %q не даст
