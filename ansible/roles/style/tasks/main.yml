@@ -68,12 +68,20 @@
   # «Эта машина» ниже.
   ansible.builtin.blockinfile:
     path: "{{ style_file }}"
-    marker: "<!-- ─────── vps-dev: как работать, пишет выкатка ─────── {mark} -->"
+    marker: "{{ style_work_marker }}"
     block: "{{ lookup('template', 'prompt-work.md.j2') }}"
     insertbefore: BOF
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
+
+- name: Сохранить источник и контрольные суммы правил работы
+  ansible.builtin.template:
+    src: check-work-style.j2
+    dest: "{{ style_work_dir }}/check"
+    owner: "{{ style_user }}"
+    group: "{{ style_user }}"
+    mode: '0755'
 
 - name: Оглавление справок в общем промпте
   # Одна строка на тему: по ней видно, нужна справка или нет. Остальной

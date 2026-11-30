@@ -246,6 +246,19 @@ secrets_env_lines() {
 # Относительно домашнего каталога dev на машине — и для rsync, и для cd.
 readonly PULL_SRC='.vps-dev/src'
 
+set_source_revision() {
+    local changes
+    VPS_DEV_SOURCE_SHA="$(git -C "$ROOT_DIR" rev-parse --verify HEAD 2>/dev/null)" || VPS_DEV_SOURCE_SHA=unknown
+    VPS_DEV_SOURCE_REF="$(git -C "$ROOT_DIR" symbolic-ref --quiet HEAD 2>/dev/null)" || VPS_DEV_SOURCE_REF="$VPS_DEV_SOURCE_SHA"
+    VPS_DEV_SOURCE_STATE=unknown
+    if [ "$VPS_DEV_SOURCE_SHA" != unknown ] &&
+        changes="$(git --no-optional-locks -C "$ROOT_DIR" status --porcelain --untracked-files=normal)"; then
+        VPS_DEV_SOURCE_STATE=clean
+        [ -z "$changes" ] || VPS_DEV_SOURCE_STATE=dirty
+    fi
+    export VPS_DEV_SOURCE_SHA VPS_DEV_SOURCE_REF VPS_DEV_SOURCE_STATE
+}
+
 ssh_opts() {
     printf '%s' "-o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS} -i ${SSH_KEY}"
 }
@@ -284,7 +297,12 @@ ansible_pull_run() {
     # Открытая половина ключа — тем же файлом окружения: в ней пробел,
     # а через аргументы удалённой команды он не переживает двух оболочек.
     # shellcheck disable=SC2086,SC2029  # флаги должны разбиться на слова; подстановки — намеренно здесь
-    { secrets_env_lines shell; printf 'DEV_CONTROL_PUBKEY=%q\n' "$pubkey"; } \
+    {
+        secrets_env_lines shell
+        printf 'DEV_CONTROL_PUBKEY=%q\n' "$pubkey"
+        printf 'VPS_DEV_SOURCE_SHA=%q\nVPS_DEV_SOURCE_REF=%q\nVPS_DEV_SOURCE_STATE=%q\n' \
+            "$VPS_DEV_SOURCE_SHA" "$VPS_DEV_SOURCE_REF" "$VPS_DEV_SOURCE_STATE"
+    } \
         | ssh $opts "dev@${addr}" "umask 077; cat > ${env_remote}" \
         || die "Не смог передать секреты на ${name}"
 
@@ -346,6 +364,7 @@ ansible_run() {
         -e HOME=/tmp \
         -e ANSIBLE_CONFIG=/work/ansible.cfg \
         -e ANSIBLE_FORCE_COLOR=1 \
+        -e VPS_DEV_SOURCE_SHA -e VPS_DEV_SOURCE_REF -e VPS_DEV_SOURCE_STATE \
         "$ANSIBLE_IMAGE" "$@"
     local rc=$?
     cleanup_ansible_env

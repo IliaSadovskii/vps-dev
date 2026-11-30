@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+import argparse
+import hashlib
+from pathlib import Path
+
+sha = {{ lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_SHA', default='unknown') | to_json }}
+ref = {{ lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_REF', default='unknown') | to_json }}
+state = {{ lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_STATE', default='unknown') | to_json }}
+prompt = Path({{ style_file | to_json }})
+marker = {{ style_work_marker | to_json }}
+expected = {
+    prompt: "{{ lookup('ansible.builtin.template', 'prompt-work.md.j2') | hash('sha256') }}",
+    Path({{ (style_work_dir ~ '/master.md') | to_json }}): "{{ lookup('ansible.builtin.template', 'work-master.md.j2') | hash('sha256') }}",
+    Path({{ (style_work_dir ~ '/review.md') | to_json }}): "{{ lookup('ansible.builtin.template', 'work-review.md.j2') | hash('sha256') }}",
+}
+
+
+def work_block(data):
+    lines = data.splitlines(keepends=True)
+    begin, end = [(marker.replace("{mark}", mark) + "\n").encode() for mark in ("BEGIN", "END")]
+    if lines.count(begin) != 1 or lines.count(end) != 1 or lines.index(begin) >= lines.index(end):
+        raise ValueError("нарушены маркеры блока")
+    return b"".join(lines[lines.index(begin) + 1:lines.index(end)])
+
+
+parser = argparse.ArgumentParser(description="Сверка установленных правил работы")
+parser.add_argument("expected_sha", nargs="?", help="ожидаемый полный Git SHA чистой копии")
+args = parser.parse_args()
+print(f"Источник Ansible — {ref} {sha} ({state})")
+ok = args.expected_sha is None or (state == "clean" and sha == args.expected_sha)
+if not ok:
+    print("Источник отличается от ожидаемой чистой редакции")
+
+for path, digest in expected.items():
+    try:
+        data = path.read_bytes()
+        if path == prompt:
+            data = work_block(data)
+        status = "совпадает" if hashlib.sha256(data).hexdigest() == digest else "содержимое отличается"
+    except OSError:
+        status = "файл недоступен"
+    except ValueError as error:
+        status = str(error)
+    print(f"{path.name} — {status}")
+    ok = ok and status == "совпадает"
+
+raise SystemExit(0 if ok else 1)
