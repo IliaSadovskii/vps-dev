@@ -245,16 +245,22 @@ secrets_env_lines() {
 # и так публична, а роль base по ней проверяет, что не стирает наш ключ.
 # Относительно домашнего каталога dev на машине — и для rsync, и для cd.
 readonly PULL_SRC='.vps-dev/src'
+readonly PULL_LOCK='.vps-dev/src.lock'
 
 set_source_revision() {
-    local changes
-    VPS_DEV_SOURCE_SHA="$(git -C "$ROOT_DIR" rev-parse --verify HEAD 2>/dev/null)" || VPS_DEV_SOURCE_SHA=unknown
-    VPS_DEV_SOURCE_REF="$(git -C "$ROOT_DIR" symbolic-ref --quiet HEAD 2>/dev/null)" || VPS_DEV_SOURCE_REF="$VPS_DEV_SOURCE_SHA"
+    local toplevel changes
+    VPS_DEV_SOURCE_SHA=unknown
+    VPS_DEV_SOURCE_REF=unknown
     VPS_DEV_SOURCE_STATE=unknown
-    if [ "$VPS_DEV_SOURCE_SHA" != unknown ] &&
-        changes="$(git --no-optional-locks -C "$ROOT_DIR" status --porcelain --untracked-files=normal)"; then
-        VPS_DEV_SOURCE_STATE=clean
-        [ -z "$changes" ] || VPS_DEV_SOURCE_STATE=dirty
+    if toplevel="$(git -C "$ROOT_DIR" rev-parse --show-toplevel 2>/dev/null)" &&
+        [[ "$toplevel" -ef "$ROOT_DIR" ]]; then
+        VPS_DEV_SOURCE_SHA="$(git -C "$ROOT_DIR" rev-parse --verify HEAD 2>/dev/null)" || VPS_DEV_SOURCE_SHA=unknown
+        VPS_DEV_SOURCE_REF="$(git -C "$ROOT_DIR" symbolic-ref --quiet HEAD 2>/dev/null)" || VPS_DEV_SOURCE_REF="$VPS_DEV_SOURCE_SHA"
+        if [ "$VPS_DEV_SOURCE_SHA" != unknown ] &&
+            changes="$(git --no-optional-locks -C "$ROOT_DIR" status --porcelain --untracked-files=normal)"; then
+            VPS_DEV_SOURCE_STATE=clean
+            [ -z "$changes" ] || VPS_DEV_SOURCE_STATE=dirty
+        fi
     fi
     export VPS_DEV_SOURCE_SHA VPS_DEV_SOURCE_REF VPS_DEV_SOURCE_STATE
 }
@@ -271,20 +277,28 @@ remote_has_ansible() {
 }
 
 # ansible_pull_run ИМЯ АДРЕС [аргументы ansible-playbook…]
-ansible_pull_run() {
+ansible_pull_run() (
     local name="$1" addr="$2"; shift 2
     require_ssh_key
     local opts; opts="$(ssh_opts)"
 
+    local stamp_dir receipt receiver marker
+    stamp_dir="$(mktemp -d)" || die "Не смог создать метку снимка"
+    trap 'rmdir "$stamp_dir"' EXIT
+    receipt="${stamp_dir##*/}"
+    marker="${PULL_SRC}/ansible/.source-id"
+    # Снять старую метку до rsync и поставить новую только после доставки.
+    printf -v receiver 'mkdir -p .vps-dev && flock %s sh -c %q sh' "$PULL_LOCK" \
+        "rm -f $marker && rsync \"\$@\" && printf '%s\n' $(printf '%q' "$receipt") > $marker"
+
     say "${name}: Ansible на самой машине — присылаю репозиторий"
-    # shellcheck disable=SC2086  # флаги должны разбиться на слова
-    rsync -az --mkpath --delete --exclude .facts --exclude .ansible --exclude known_hosts \
-        -e "ssh ${opts}" \
+    rsync -az --checksum --mkpath --delete --exclude .facts --exclude .ansible --exclude known_hosts \
+        -e "ssh ${opts}" --rsync-path="$receiver" \
         "${ROOT_DIR}/ansible" "${ROOT_DIR}/servers.yml" "dev@${addr}:${PULL_SRC}/" \
         || die "Не смог прислать репозиторий на ${name}"
 
     local pubkey; pubkey="$(ssh-keygen -y -f "$SSH_KEY")"
-    local env_remote="/dev/shm/vps-dev-$$.env"
+    local env_remote="/dev/shm/vps-dev-${receipt}.env"
 
     # Аргументы playbook — в одну строку, каждый экранирован для удалённой
     # оболочки: имена машин, метки и -e без пробелов, но %q не даст
@@ -306,16 +320,23 @@ ansible_pull_run() {
         | ssh $opts "dev@${addr}" "umask 077; cat > ${env_remote}" \
         || die "Не смог передать секреты на ${name}"
 
-    # Файл окружения читается и тут же стирается — до запуска playbook.
-    # shellcheck disable=SC2086,SC2029  # флаги должны разбиться на слова; подстановки — намеренно здесь
-    ssh $opts "dev@${addr}" "set -a; . ${env_remote}; set +a; rm -f ${env_remote};
+    # Между rsync и playbook другой запуск мог прислать снимок. Держим
+    # тот же замок от проверки метки до выхода из playbook.
+    local run
+    run="
         cd ${PULL_SRC}/ansible &&
+        test \"\$(cat .source-id 2>/dev/null)\" = $(printf '%q' "$receipt") ||
+            { echo 'Снимок Ansible заменён другой доставкой. Повторите запуск.' >&2; exit 1; }
         ANSIBLE_CONFIG=ansible.cfg \
         ANSIBLE_LOCAL_TEMP=\$HOME/.ansible/local-tmp \
         ANSIBLE_COLLECTIONS_PATH=/usr/share/ansible/collections \
         ANSIBLE_FORCE_COLOR=1 \
         /usr/local/bin/ansible-playbook -i ../servers.yml -i inventory -c local site.yml${args}"
-}
+    # Секреты стираются до ожидания замка.
+    # shellcheck disable=SC2086,SC2029  # флаги должны разбиться на слова; подстановки — намеренно здесь
+    ssh $opts "dev@${addr}" "set -a; . ${env_remote}; set +a; rm -f ${env_remote};
+        exec flock ${PULL_LOCK} bash -c $(printf '%q' "$run")"
+)
 
 # --- Запуск Ansible в контейнере ---------------------------------------------
 #

@@ -1,17 +1,24 @@
 #!/usr/bin/python3
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
-sha = {{ lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_SHA', default='unknown') | to_json }}
-ref = {{ lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_REF', default='unknown') | to_json }}
-state = {{ lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_STATE', default='unknown') | to_json }}
-prompt = Path({{ style_file | to_json }})
-marker = {{ style_work_marker | to_json }}
+{% macro json_value(value) -%}
+json.loads({{ value | to_json | to_json }})
+{%- endmacro %}
+sha = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_SHA', default='unknown')) }}
+ref = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_REF', default='unknown')) }}
+state = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_STATE', default='unknown')) }}
+prompt = Path({{ json_value(style_file) }})
+marker = {{ json_value(style_work_marker) }}
 expected = {
     prompt: "{{ lookup('ansible.builtin.template', 'prompt-work.md.j2') | hash('sha256') }}",
-    Path({{ (style_work_dir ~ '/master.md') | to_json }}): "{{ lookup('ansible.builtin.template', 'work-master.md.j2') | hash('sha256') }}",
-    Path({{ (style_work_dir ~ '/review.md') | to_json }}): "{{ lookup('ansible.builtin.template', 'work-review.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/master.md') }}): "{{ lookup('ansible.builtin.template', 'work-master.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/review.md') }}): "{{ lookup('ansible.builtin.template', 'work-review.md.j2') | hash('sha256') }}",
+{% if style_claude_agents is defined and not (style_claude_agents.skipped | default(false)) %}
+    Path({{ json_value(style_claude_agents_dir ~ '/reviewer.md') }}): "{{ lookup('ansible.builtin.template', 'agent-reviewer.md.j2') | hash('sha256') }}",
+{% endif %}
 }
 
 
