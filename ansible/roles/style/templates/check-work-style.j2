@@ -10,6 +10,7 @@ json.loads({{ value | to_json | to_json }})
 sha = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_SHA', default='unknown')) }}
 ref = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_REF', default='unknown')) }}
 state = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_STATE', default='unknown')) }}
+host_keys = {{ json_value(lookup('ansible.builtin.env', 'VPS_DEV_SOURCE_HOST_KEYS', default='unknown')) }}
 prompt = Path({{ json_value(style_file) }})
 marker = {{ json_value(style_work_marker) }}
 expected = {
@@ -34,6 +35,7 @@ parser = argparse.ArgumentParser(description="Сверка установлен�
 parser.add_argument("expected_sha", nargs="?", help="ожидаемый полный Git SHA чистой копии")
 args = parser.parse_args()
 print(f"Источник Ansible — {ref} {sha} ({state})")
+print(f"Файл подключения ansible/known_hosts — {host_keys}")
 ok = args.expected_sha is None or (state == "clean" and sha == args.expected_sha)
 if not ok:
     print("Источник отличается от ожидаемой чистой редакции")
