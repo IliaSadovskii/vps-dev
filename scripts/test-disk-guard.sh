@@ -8,7 +8,8 @@ set -euo pipefail
 
 guard="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ansible/roles/dockergc/files/vps-dev-disk-guard"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+# Случай «каталог не удалился» оставляет каталог без права записи.
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 bad=0
 
 mkdir "$work/bin"
@@ -16,7 +17,9 @@ mkdir "$work/bin"
 # Docker из файла: список контейнеров в виде `docker inspect`. `compose -p X
 # down` записывает имя проекта в журнал и убирает его контейнеры из списка —
 # кроме проектов из FAKE_DOWN_FAIL (down падает) и FAKE_DOWN_STUCK (down
-# отвечает нулём, а контейнеры остаются).
+# отвечает нулём, а контейнеры остаются). FAKE_DOCKER_BROKEN — Docker не
+# отвечает: ps (`docker ps` падает), inspect (отдаёт не JSON), after-down
+# (`docker ps` падает, как только что-нибудь погашено).
 cat > "$work/bin/docker" <<'PY'
 #!/usr/bin/env python3
 import json
@@ -28,8 +31,15 @@ path = os.environ["FAKE_DOCKER_STATE"]
 with open(path, encoding="utf-8") as f:
     state = json.load(f)
 project = lambda c: c["Config"]["Labels"].get("com.docker.compose.project")
+broken = os.environ.get("FAKE_DOCKER_BROKEN", "")
+if broken == "after-down" and os.path.getsize(os.environ["FAKE_DOWN_LOG"]):
+    broken = "ps"
 
-if args[:1] == ["ps"]:
+if args[:1] == ["ps"] and broken == "ps":
+    sys.exit("Cannot connect to the Docker daemon")
+elif args[:1] == ["inspect"] and broken == "inspect":
+    print("не JSON")
+elif args[:1] == ["ps"]:
     everything = any(a.startswith("-") and "a" in a for a in args[1:])
     print("\n".join(c["Id"] for c in state if everything or c["State"]["Running"]))
 elif args[:1] == ["inspect"]:
@@ -67,7 +77,7 @@ git -C "$work/origin" add README
 git -C "$work/origin" -c user.name=test -c user.email=test@example.invalid commit -q -m init
 
 # start <название случая>: чистая песочница — каталог стендов, пустой
-# «/tmp», Docker без контейнеров.
+# «/tmp», Docker без контейнеров и без поломок.
 n=0
 start() {
     n=$((n + 1))
@@ -78,6 +88,7 @@ start() {
     echo '[]' > "$box/docker.json"
     : > "$box/down.log"
     : > "$box/out"
+    fail='' stuck='' broken='' protected=''
 }
 
 # idle <путь>: все файлы — трёхдневной давности, дольше DISKGUARD_IDLE_HOURS.
@@ -91,11 +102,20 @@ copy() {
     idle "$stands/$1"
 }
 
+# plain <имя>: каталог без git в корне, который три дня не трогали.
+plain() {
+    mkdir -p "$stands/$1"
+    echo заметки > "$stands/$1/notes"
+    idle "$stands/$1"
+}
+
 # container <проект> <рабочий каталог проекта> [каталог, подключённый томом]
+# [когда запущен — по умолчанию три дня назад]
 container() {
-    jq --arg p "$1" --arg w "$2" --arg b "${3:-}" '. + [{
+    jq --arg p "$1" --arg w "$2" --arg b "${3:-}" \
+        --arg s "$(date -u -d "${4:-3 days ago}" +%Y-%m-%dT%H:%M:%S.000000000Z)" '. + [{
             Id: "c\(length)",
-            State: {Running: true},
+            State: {Running: true, StartedAt: $s},
             Config: {Labels: {
                 "com.docker.compose.project": $p,
                 "com.docker.compose.project.working_dir": $w}},
@@ -106,10 +126,13 @@ container() {
 
 # guard [--dry-run]: проход сторожа по песочнице. Порог 101% — жёсткий
 # проход по заполненности диска не начнётся, сколько бы ни было занято.
+# Поломки (fail, stuck, broken) и защищённые проекты (protected) случай
+# задаёт переменными до вызова.
 guard() {
     PATH="$work/bin:$PATH" \
     FAKE_DOCKER_STATE="$box/docker.json" FAKE_DOWN_LOG="$box/down.log" \
-    FAKE_DOWN_FAIL="${fail:-}" FAKE_DOWN_STUCK="${stuck:-}" \
+    FAKE_DOWN_FAIL="$fail" FAKE_DOWN_STUCK="$stuck" FAKE_DOCKER_BROKEN="$broken" \
+    DOCKERGC_PROTECTED_PROJECTS="$protected" \
     DISKGUARD_STANDS_DIRS="$stands" DISKGUARD_TMP_DIR="$box/tmp" \
     DISKGUARD_IDLE_HOURS=24 DISKGUARD_THRESHOLD_PERCENT=101 \
     DISKGUARD_DEPLOY_USER="$(id -un)" DISKGUARD_BIN_DIR="$work/bin" \
@@ -127,6 +150,7 @@ gone()   { [ ! -e "$stands/$1" ] || flunk "копия $1 осталась"; }
 stays()  { [ -d "$stands/$1" ] || flunk "копия $1 снесена"; }
 downed() { [ "$(sort "$box/down.log" | xargs)" = "$1" ] || flunk "погашено «$(sort "$box/down.log" | xargs)», ждали «$1»"; }
 says()   { grep -qF -- "$1" "$box/out" || flunk "в отчёте нет «$1»"; }
+silent() { ! grep -qF -- "$1" "$box/out" || flunk "в отчёте есть «$1»"; }
 logged() { grep -qsF -- "$1" "$box/state/diskguard.log" || flunk "в журнале нет «$1»"; }
 
 start "простаивающая копия с контейнерами гасится и сносится"
@@ -149,6 +173,15 @@ copy a
 guard
 downed ""; gone a
 
+start "копия репозитория в /tmp гасится и сносится, прочее в /tmp не трогается"
+git clone -q "$work/origin" "$box/tmp/repo"
+mkdir "$box/tmp/junk"; idle "$box/tmp"
+container stand-tmp "$box/tmp/repo"
+guard
+downed "stand-tmp"; says "$box/tmp/repo"; says "погашены проекты: stand-tmp"
+[ ! -e "$box/tmp/repo" ] || flunk "копия в /tmp осталась"
+[ -d "$box/tmp/junk" ] || flunk "снесён каталог /tmp без git"
+
 start "копия с .stand-keep не трогается"
 copy a
 touch "$stands/a/.stand-keep"; idle "$stands/a"
@@ -156,14 +189,31 @@ container stand-a "$stands/a"
 guard
 downed ""; stays a
 
-start "копия с незакоммиченным не трогается и не гасится"
+start "копия с незакоммиченным не трогается и не гасится, названа в журнале"
 copy a
 echo правка > "$stands/a/new.txt"; idle "$stands/a"
 container stand-a "$stands/a"
 guard --dry-run
 downed ""; stays a; says "незакоммиченные правки"
 guard
-downed ""; stays a
+downed ""; stays a; logged "$stands/a (незакоммиченные правки)"
+
+start "каталог без git с чистыми вложенными репозиториями сносится, запись о worktree снята"
+plain pile
+git clone -q "$work/origin" "$stands/pile/clone"
+git -C "$work/origin" worktree add -q "$stands/pile/deep/wt" -b "wt-$n"
+idle "$stands/pile"
+guard
+downed ""; gone pile
+! git -C "$work/origin" worktree list | grep -qF "$stands/pile" || flunk "запись о вложенном worktree осталась"
+
+start "каталог без git с незакоммиченным во вложенном репозитории не трогается и не гасится"
+plain pile
+git clone -q "$work/origin" "$stands/pile/deep/clone"
+echo правка > "$stands/pile/deep/clone/new.txt"; idle "$stands/pile"
+container stand-pile "$stands/pile/deep/clone"
+guard
+downed ""; stays pile; says "$stands/pile (deep/clone: незакоммиченные правки)"
 
 start "копия с недавними правками не трогается и не гасится"
 copy a
@@ -172,11 +222,24 @@ container stand-a "$stands/a"
 guard
 downed ""; stays a
 
+start "стенд, поднятый недавно, не гасится, хотя файлы давно не менялись"
+copy a
+container stand-a "$stands/a" "" "3 days ago"
+container stand-a "$stands/a" "" "2 hours ago"
+guard
+downed ""; stays a
+
 start "копия, в которой стоит процесс, не трогается и не гасится"
 copy a
 container stand-a "$stands/a"
 (cd "$stands/a" && exec sleep 60) &
 pid=$!
+# Сторож узнаёт о процессе по /proc/<pid>/cwd — ждём, пока он туда встанет.
+for _ in $(seq 100); do
+    [ "/proc/$pid/cwd" -ef "$stands/a" ] && break
+    sleep 0.05
+done
+[ "/proc/$pid/cwd" -ef "$stands/a" ] || flunk "процесс не встал в копию — случай ничего не проверил"
 guard
 kill "$pid"; wait "$pid" 2>/dev/null || true
 downed ""; stays a
@@ -184,6 +247,13 @@ downed ""; stays a
 start "копия, подключённая томом к чужому проекту, пропускается"
 copy lane
 container contour-lane "$box/platform" "$stands/lane/app"
+guard
+downed ""; stays lane
+
+start "копию держит том чужого проекта, подключённый через ссылку"
+copy lane
+ln -s "$stands/lane" "$box/link"
+container contour-lane "$box/platform" "$box/link/app"
 guard
 downed ""; stays lane
 
@@ -203,16 +273,58 @@ downed ""; stays a; says "проект contour поднят ещё и из $box/
 guard
 downed ""; stays a
 
+start "защищённый проект не гасится, даже когда весь поднят из копии"
+copy a
+container listate-contour "$stands/a"
+container listate-contour "$stands/a"
+protected="listate listate-contour"
+guard --dry-run
+downed ""; stays a; says "$stands/a (проект listate-contour защищён"
+guard
+downed ""; stays a; logged "$stands/a (проект listate-contour защищён"
+
+start "проект, поднятый через ссылку из копии, копии не принадлежит"
+plain pile
+ln -s "$box/platform" "$stands/pile/platform"; idle "$stands/pile"
+container live "$stands/pile/platform"
+guard
+downed ""; gone pile
+[ -d "$box/platform" ] || flunk "снесена папка, на которую вела ссылка"
+
+start "Docker не ответил — копии не разбираются вовсе"
+copy a
+copy b
+container stand-b "$stands/b"
+broken=ps
+guard
+downed ""; stays a; stays b; says "Docker не ответил"; logged "Docker не ответил"
+
+start "Docker ответил не JSON — копии не разбираются вовсе"
+copy a
+container other "$box/platform"
+broken=inspect
+guard
+downed ""; stays a; says "Docker не ответил"
+
+start "после down Docker не ответил — копия остаётся"
+copy a
+container stand-a "$stands/a"
+broken=after-down
+guard
+downed "stand-a"; stays a; says "$stands/a (после down Docker не ответил; погашены: stand-a)"
+
 start "сбой down — копия остаётся и названа в отчёте"
 copy a
 container stand-a "$stands/a"
-fail=stand-a guard
+fail=stand-a
+guard
 downed "stand-a"; stays a; says "$stands/a (проект stand-a: "; says "стенд не гасится"; logged "$stands/a (проект stand-a: "
 
 start "down ответил нулём, а контейнеры остались — копия остаётся"
 copy a
 container stand-a "$stands/a"
-stuck=stand-a guard
+stuck=stand-a
+guard
 downed "stand-a"; stays a; says "$stands/a (после down остались контейнеры"
 
 start "из двух проектов погас один — копия остаётся, погашенный назван"
@@ -220,8 +332,21 @@ copy a
 mkdir "$stands/a/platform"; idle "$stands/a"
 container stand-a "$stands/a"
 container stand-a-platform "$stands/a/platform"
-fail=stand-a-platform guard
+fail=stand-a-platform
+guard
 downed "stand-a stand-a-platform"; stays a; says "проект stand-a-platform: "; says "погашены: stand-a"
+
+start "каталог не удалился — в снесённые не пишется, назван"
+plain pile
+mkdir "$stands/pile/locked"; echo x > "$stands/pile/locked/file"; idle "$stands/pile"
+chmod a-w "$stands/pile/locked"
+container stand-pile "$stands/pile"
+# root удалит и из каталога без права записи — от него случай не воспроизвести.
+if [ "$(id -u)" -ne 0 ]; then
+    guard
+    downed "stand-pile"; stays pile; silent "брошенные копии (не тронуты"
+    says "$stands/pile (каталог не удалился; погашены: stand-pile)"; logged "каталог не удалился"
+fi
 
 start "чужие копии рядом не задеты"
 copy a
