@@ -212,6 +212,86 @@
   loop: [reviewer, researcher]
   register: style_claude_agents
 
+# ═══ Paseo: профили ролей ════════════════════════════════════════════
+# Зачем и почему через `paseo daemon config set` — в defaults
+# (style_paseo_profiles).
+
+- name: Есть ли config.json Paseo
+  ansible.builtin.stat:
+    path: "{{ style_paseo_home }}/config.json"
+  register: style_paseo_config
+
+- name: Прочитать config.json Paseo
+  ansible.builtin.slurp:
+    src: "{{ style_paseo_home }}/config.json"
+  register: style_paseo_raw
+  when: style_paseo_config.stat.exists
+
+- name: Текущие профили и провайдер исполнителя
+  ansible.builtin.set_fact:
+    style_paseo_now: >-
+      {{ (style_paseo_raw.content | b64decode | from_json)
+         if style_paseo_config.stat.exists else {} }}
+
+- name: Чужие профили Paseo — как есть
+  # Свой профиль — по id; его выкатка ставит заново (промпт мог поменяться).
+  ansible.builtin.set_fact:
+    style_paseo_profiles_want: >-
+      {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+         | rejectattr('id', 'in', style_paseo_profiles | map(attribute='id') | list) | list }}
+
+- name: Свои профили Paseo — исполнитель, ревьюер, исследователь
+  ansible.builtin.set_fact:
+    style_paseo_profiles_want: >-
+      {{ style_paseo_profiles_want + [{
+           'id': item.id,
+           'name': item.name,
+           'provider': item.provider,
+           'model': style_paseo_model,
+           'modeId': style_paseo_mode,
+           'systemPrompt': lookup('ansible.builtin.template', item.prompt) | trim,
+           'notes': item.notes}] }}
+  loop: "{{ style_paseo_profiles }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Провайдер исполнителя и профили в config.json Paseo
+  # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
+  # перезапуска демона перечитывает его (сессии агентов не рвутся). Демон
+  # не запущен — сохранит, применит при старте. От владельца файла.
+  ansible.builtin.command:
+    argv:
+      - paseo
+      - daemon
+      - config
+      - set
+      - --home
+      - "{{ style_paseo_home }}"
+      - "{{ item.path }}"
+      - "{{ item.want | to_json }}"
+  # Провайдеры Paseo задаёт только целиком (ключи у них свои): чужие —
+  # из файла как есть, свой — заново.
+  loop:
+    - path: agents.providers
+      now: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true) }}"
+      want: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true)
+                | combine({style_paseo_executor_provider: style_paseo_executor_provider_def}) }}"
+    - path: daemon.agentProfiles
+      now: "{{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([]) }}"
+      want: "{{ style_paseo_profiles_want }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: item.now != item.want
+  vars:
+    style_paseo_executor_provider_def:
+      extends: claude
+      label: Claude — исполнитель
+      description: Claude Code с признаком исполнителя для хука context-handoff
+      env: "{{ style_paseo_executor_env }}"
+  become: true
+  become_user: "{{ style_user }}"
+  changed_when: true
+
 - name: Сохранить источник и контрольные суммы правил работы
   ansible.builtin.template:
     src: check-work-style.j2
