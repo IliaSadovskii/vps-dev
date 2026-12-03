@@ -46,6 +46,27 @@
         success_msg: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
       tags: always
 
+    - name: Есть ли файл ценных данных машины
+      # До любых изменений на машине. Его читают уборка Docker (роль
+      # dockergc, dockergc_valuable_data_file) и сторож guard-destructive-db
+      # (роль style). Содержимое ведёт владелец руками, в репозитории его нет
+      # (план paseo-process, Р6), и выкатка его не создаёт: пустой файл
+      # снимает защиту, это решает владелец, а не прогон.
+      ansible.builtin.stat:
+        path: /etc/vps-dev/valuable-data.conf
+      register: dev_valuable_data
+      check_mode: false
+      tags: always
+
+    - name: Без файла ценных данных не выкатывать
+      ansible.builtin.fail:
+        msg: >-
+          Нет /etc/vps-dev/valuable-data.conf — список compose-проектов с
+          ценными данными, по одному в строке; пустой файл — беречь нечего.
+          Создай и запусти выкатку снова
+      when: not dev_valuable_data.stat.exists
+      tags: always
+
     - name: Показать, к чему подключились
       ansible.builtin.debug:
         msg: >
