@@ -95,11 +95,13 @@ fi
 
 # --- Другая машина -----------------------------------------------------------
 
-# До списка стендов: он про эту машину. Своя — localhost, 127.x, ::1, сокет.
-# Имя без точки сторож от чужой машины не отличит (tailnet, ~/.ssh/config),
-# поэтому базу своего стенда стирают без адреса, из её контейнера.
+# До списка стендов: он про эту машину. Своя — localhost, *.localhost,
+# 127.x, ::1, сокет. У клиента базы своя и машина с именем без точки: так
+# в сети compose зовут службу базы стенда (postgres, crm-postgres, db), а
+# с точкой или чужим IP — другая машина (решение владельца 2026-12-03).
+# У docker имя без точки — другая машина: демон из tailnet или ~/.ssh/config.
 elsewhere() {
-  refuse "$what, а команда идёт на другую машину ($1). Решение владельца — про стенды и тестовые базы этой машины; на другой такие команды запускает владелец сам — попроси его. Базу своего стенда стирай без адреса, из её контейнера: docker compose exec <служба базы> dropdb …"
+  refuse "$what, а команда идёт на другую машину ($1). Решение владельца — про стенды и тестовые базы этой машины; на другой такие команды запускает владелец сам — попроси его. Базу своего стенда стирай по имени её службы без точки или из её контейнера: docker compose exec <служба базы> dropdb …"
 }
 has '(^|[;&|({[:space:]])ssh[[:space:]]' && elsewhere "ssh"
 
@@ -109,17 +111,21 @@ while read -r context; do
   [ -z "$context" ] || [ "$context" = default ] || elsewhere "docker --context $context"
 done < <(grep -oE -e "--context[[:space:]=]+$value" <<<"$low" | sed -E "s/^--context[[:space:]=]+[\"']?//")
 
-# Адреса: DOCKER_HOST, PGHOST, --host, -h клиента базы, docker -H (заглавная —
-# по исходной команде), postgres://. От адреса остаётся имя машины.
-while read -r address; do
+# Адреса — строками «вид адрес»: db — PGHOST, -h и --host клиента базы,
+# postgres://; docker — DOCKER_HOST, docker -H и --host (заглавная — по
+# исходной команде). От адреса остаётся имя машины.
+local_host='localhost|[a-z0-9_-]+\.localhost|127(\.[0-9]+){1,3}|\[?::1\]?|/.*|unix://.*'
+while read -r kind address; do
   host=$(sed -E 's#^(tcp|https?|postgres(ql)?)://##; /^unix:/!{ s#[/?].*$##; s#^.*@##; s#^(\[[^]]*\]|[^:]*):[0-9]+$#\1# }' <<<"$address")
-  [ -z "$host" ] || [[ "$host" =~ ^(localhost|127(\.[0-9]+){1,3}|\[?::1\]?|/.*|unix://.*)$ ]] \
-    || elsewhere "адрес $host"
+  [ -z "$host" ] || [[ "$host" =~ ^($local_host)$ ]] && continue
+  [ "$kind" = db ] && [[ "$host" =~ ^[a-z0-9_-]+$ ]] && continue
+  elsewhere "адрес $host"
 done < <(
-  grep -oE -e "(docker_host=|pghost=|--host[[:space:]=]+)$value" <<<"$low" | sed -E "s/^(docker_host=|pghost=|--host[[:space:]=]+)[\"']?//"
-  grep -oE "(psql|pg_[a-z]+|dropdb)[^|;&]*[[:space:]]-h[[:space:]=]*$value" <<<"$low" | sed -E "s/.*[[:space:]]-h[[:space:]=]*[\"']?//"
-  grep -oE "(^|[;&|({[:space:]])docker([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+-H[[:space:]=]*$value" <<<"$flat" | sed -E "s/.*-H[[:space:]=]*[\"']?//" | tr '[:upper:]' '[:lower:]'
-  grep -oE "postgres(ql)?://[^[:space:]\"']*" <<<"$low"
+  grep -oE -e "pghost=$value" <<<"$low" | sed -E "s/^pghost=[\"']?/db /"
+  grep -oE "(psql|pg_[a-z]+|dropdb)[^|;&]*[[:space:]](-h|--host)[[:space:]=]*$value" <<<"$low" | sed -E "s/.*[[:space:]](-h|--host)[[:space:]=]*[\"']?/db /"
+  grep -oE "postgres(ql)?://[^[:space:]\"']*" <<<"$low" | sed 's/^/db /'
+  grep -oE -e "docker_host=$value" <<<"$low" | sed -E "s/^docker_host=[\"']?/docker /"
+  grep -oE "(^|[;&|({[:space:]])docker([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+(-H|--host)[[:space:]=]*$value" <<<"$flat" | sed -E "s/.*(-H|--host)[[:space:]=]*[\"']?/docker /" | tr '[:upper:]' '[:lower:]'
 )
 
 # --- Защищённые стенды -------------------------------------------------------
