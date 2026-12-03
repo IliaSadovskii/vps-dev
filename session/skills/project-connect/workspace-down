@@ -19,7 +19,7 @@ tenant="$PROJECT-ws-${slug:+$slug-}$(printf '%s' "$here" | sha1sum | cut -c1-6)"
 own=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -1) || true
 dirs=$(docker ps -a --filter "label=com.docker.compose.project=$tenant" \
        --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
-if printf '%s\n' "$dirs" | grep -vxqF -e "$here" -e ''; then
+if grep -vxqF -e "$here" -e '' <<< "$dirs"; then
     echo "Проект docker «$tenant» поднят из другой папки — не трогаю." >&2; exit 1
 fi
 
