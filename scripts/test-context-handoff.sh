@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Примеры решений хука context-handoff: кому напоминать о передаче, а кому нет
-# (план paseo-process, Р5а). Напоминает субагенту Claude Code и исполнителю,
-# запущенному агентом Paseo (профиль «исполнитель» задаёт ему переменную
-# VPS_DEV_AGENT_ROLE=executor); мастеру и ревьюеру — нет. Журналы и каталог
-# отметок — свои, временные: настоящий ~/.cache не трогается.
+# (план paseo-process, Р5а). Хук напоминает только субагенту Claude Code;
+# основной сессии — никогда: мастер передачу не делает, исполнителю Paseo
+# пишет наблюдатель (scripts/test-context-handoff-paseo.sh), и второе
+# напоминание от хука было бы дублем — даже с прежней переменной
+# VPS_DEV_AGENT_ROLE=executor в окружении. Журналы и каталог отметок — свои,
+# временные: настоящий ~/.cache не трогается.
 set -euo pipefail
 
 hook="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ansible/roles/style/files/context-handoff"
@@ -75,37 +77,27 @@ run silent executor "$(sub e1 reviewer)" "$limit" "$step"
 usage "$session/subagents/agent-a2.jsonl" 1200
 run remind executor "$(sub a2 general-purpose)" "$limit" "$step"
 
-# ═══ Основная сессия ═══════════════════════════════════════════════════════
+# ═══ Основная сессия — молчит при любом размере ══════════════════════════
 
-# Мастер (роли в окружении нет) и ревьюер Paseo — молчит при любом размере
+# Мастер (роли в окружении нет), ревьюер и исполнитель Paseo: исполнителю
+# пишет наблюдатель, хук его не дублирует
 usage "$tmp/projects/p/master.jsonl" 5000
 run silent - "$(main master)" "$limit" "$step"
 usage "$tmp/projects/p/reviewer.jsonl" 5000
 run silent reviewer "$(main reviewer)" "$limit" "$step"
-# Исполнитель Paseo — по журналу самой сессии
-usage "$tmp/projects/p/exec.jsonl" 900
+usage "$tmp/projects/p/exec.jsonl" 5000
 run silent executor "$(main exec)" "$limit" "$step"
-usage "$tmp/projects/p/exec.jsonl" 1100
-run remind executor "$(main exec)" "$limit" "$step"
 run silent executor "$(main exec)" "$limit" "$step"
-usage "$tmp/projects/p/exec.jsonl" 1700
-run again executor "$(main exec)" "$limit" "$step"
-# Автосжатие: контекст упал ниже порога и вырос снова — отсчёт заново
-usage "$tmp/projects/p/exec.jsonl" 300
-run silent executor "$(main exec)" "$limit" "$step"
-usage "$tmp/projects/p/exec.jsonl" 1050
-run remind executor "$(main exec)" "$limit" "$step"
-# Странный идентификатор сессии и нет журнала — тихо
-run silent executor "$(main '../x')" "$limit" "$step"
-run silent executor "$(main nojournal)" "$limit" "$step"
 
 # ═══ Сбои — тихий выход 0 ══════════════════════════════════════════════════
 
-usage "$tmp/projects/p/exec2.jsonl" 5000
-run silent executor "$(main exec2)" "$limit"
-run silent executor "$(main exec2)" "$limit" 0
-run silent executor "не JSON" "$limit" "$step"
-run silent executor "" "$limit" "$step"
+usage "$session/subagents/agent-s1.jsonl" 5000
+run silent - "$(sub s1 general-purpose)" "$limit"
+run silent - "$(sub s1 general-purpose)" "$limit" 0
+run silent - "$(sub '../x' general-purpose)" "$limit" "$step"
+run silent - "$(sub nojournal general-purpose)" "$limit" "$step"
+run silent - "не JSON" "$limit" "$step"
+run silent - "" "$limit" "$step"
 
 if [ "$bad" -ne 0 ]; then
     exit 1
