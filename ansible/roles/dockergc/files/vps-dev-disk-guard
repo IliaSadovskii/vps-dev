@@ -38,9 +38,12 @@
 #     закончил сессию, не убрав, — и десять таких стендов CRM по 2–5 суток
 #     держали половину памяти машины. Кто держит стенд намеренно, ставит
 #     KEEP_MARKER.
-#     Чьи контейнеры — решают пути, а ссылки в них развёрнуты: проект,
-#     поднятый через ссылку из копии на живую папку, копии не принадлежит.
-#     Два проекта сторож не гасит никогда, и копия тогда остаётся:
+#     Свой проект — тот, чей рабочий каталог лежит в копии на самом деле,
+#     после разворота ссылок. Проект или том, чей путь лишь записан внутри
+#     копии, а ведёт наружу (ссылка из копии на живую папку), — чужой: его
+#     сторож не гасит, а копию не сносит — vps-dev-docker-gc сверяет путь
+#     как записан и снял бы контейнеры «осиротевшего» проекта.
+#     Ещё два проекта сторож не гасит никогда, и копия тогда остаётся:
 #       - защищённый (DOCKERGC_PROTECTED_PROJECTS — список и сопоставление
 #         по имени проекта те же, что у vps-dev-docker-gc). Живой проект,
 #         пересозданный из копии целиком (compose-файл с зашитым `name:`),
@@ -202,7 +205,9 @@ def containers():
                 "started": started_at(state),
                 "project": labels.get("com.docker.compose.project") or "",
                 "workdir": real(labels.get("com.docker.compose.project.working_dir")),
+                "workdir_said": labels.get("com.docker.compose.project.working_dir") or "",
                 "binds": [real(m.get("Source")) for m in c.get("Mounts") or [] if m.get("Type") == "bind"],
+                "binds_said": [m.get("Source") or "" for m in c.get("Mounts") or [] if m.get("Type") == "bind"],
             })
         return found
     return None
@@ -212,11 +217,28 @@ def inside(child, parent):
     return child == parent or child.startswith(parent.rstrip("/") + "/")
 
 
+def within(c, here):
+    """Контейнер поднят из копии или подключает её томом — по путям с
+    развёрнутыми ссылками (`here` — такой же путь копии)."""
+    return inside(c["workdir"], here) or any(inside(b, here) for b in c["binds"])
+
+
+def linked(c, path, here):
+    """Пути контейнера, записанные внутри копии, а ведущие наружу — через
+    ссылку, лежащую в копии: [(том ли это, как записан, куда ведёт)]."""
+    paths = [(False, c["workdir_said"], c["workdir"])]
+    paths += [(True, said, to) for said, to in zip(c["binds_said"], c["binds"])]
+    return [(bind, said, to) for bind, said, to in paths
+            if (inside(said, path) or inside(said, here)) and not inside(to, here)]
+
+
 def touching(path, found):
-    """Работающие контейнеры, поднятые из копии или подключающие её томом.
-    Путь копии — с развёрнутыми ссылками, как пути контейнеров."""
-    return [c for c in found if c["running"]
-            and (inside(c["workdir"], path) or any(inside(b, path) for b in c["binds"]))]
+    """Работающие контейнеры, которые держат копию: путь проекта или тома
+    лежит в ней как записан или после разворота ссылок. Записанный путь
+    важен не меньше: по нему уборка Docker решает, что каталог проекта
+    исчез, и снимает его контейнеры как осиротевшие."""
+    here = real(path)
+    return [c for c in found if c["running"] and (within(c, here) or linked(c, path, here))]
 
 
 def obstacle(path, found, busy):
@@ -228,19 +250,28 @@ def obstacle(path, found, busy):
         return True, "", []
     if any(inside(p, here) for p in busy):
         return True, "", []
-    # Свои — работающие контейнеры проектов, поднятых из копии: их проекты
-    # гасим. Любой другой, кто держит копию (подключил её томом из чужого
-    # проекта или без compose), — чужой: копию пропускаем.
-    live = touching(here, found)
+    # Свои — работающие контейнеры проектов, чей рабочий каталог на самом
+    # деле (после разворота ссылок) лежит в копии: их проекты гасим. Любой
+    # другой, кто держит копию, — чужой, его не гасим и копию не сносим.
+    live = touching(path, found)
     own = [c for c in live if c["project"] and inside(c["workdir"], here)]
-    if len(own) < len(live):
+    others = [c for c in live if not (c["project"] and inside(c["workdir"], here))]
+    # Чужой подключил копию томом (полоса контура) — копия в работе.
+    if any(within(c, here) for c in others):
         return True, "", []
     # Запуск стенда — такая же работа с копией, как правка файла.
     if any(time.time() - c["started"] < IDLE_HOURS * 3600 for c in own):
         return True, "", []
+    # Остальные чужие держат копию только ссылкой из неё на живую папку
+    # (`2l2/listate-crm -> /projects/listate-crm`): сама копия им не нужна,
+    # но сносить её вместе со ссылкой нельзя — называем.
+    reasons = sorted({
+        (f"том проекта {c['project']}" if c["project"] else "том контейнера без compose") + f" подключён через ссылку из копии: {said} → {to}"
+        if bind else f"проект {c['project'] or 'без имени'} поднят через ссылку из копии: {said} → {to}"
+        for c in others for bind, said, to in linked(c, path, here)})
     projects = sorted({c["project"] for c in own})
-    reasons = [f"проект {p} защищён от уборки (DOCKERGC_PROTECTED_PROJECTS) — не гасим"
-               for p in projects if p in PROTECTED]
+    reasons += [f"проект {p} защищён от уборки (DOCKERGC_PROTECTED_PROJECTS) — не гасим"
+                for p in projects if p in PROTECTED]
     # `down` гасит проект по имени — все его контейнеры, откуда бы их ни
     # подняли, остановленные тоже. А копия может носить имя живого стенда
     # (часть служб контура поднимали из копии платформы): такой проект не
@@ -405,7 +436,7 @@ def sweep_stands(report):
                 if found is None:
                     lost = True
                     failed.append("после down Docker не ответил")
-                elif not failed and touching(real(path), found):
+                elif not failed and touching(path, found):
                     failed.append("после down остались контейнеры")
                 elif not failed and any(inside(p, real(path)) for p in busy):
                     failed.append("после down в копии появился процесс")
