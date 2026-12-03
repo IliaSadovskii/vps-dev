@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Поднять рабочее место задачи в этой копии репозитория: свой блок портов,
+# свои контейнеры и тома, свой .env. Зовёт Paseo при создании копии
+# (paseo.json, worktree.setup); руками — из корня копии. Повторный запуск
+# безопасен. Убрать — scripts/workspace-down.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+PROJECT=__PROJECT__                # префикс арендатора портов и проекта docker
+PORTS_FROM=__COMPOSE_WITH_PORTS__  # compose-файл, где порты — переменными
+APP_PORT_VAR=__APP_PORT_VAR__      # переменная порта, по которому открывать
+SECRETS=(__SECRETS__)              # файлы вне git из основной папки — как в .worktreeinclude
+NEW_PASSWORDS=(__PASSWORD_KEYS__)  # ключи .env, которым — новые пароли
+
+here=$(pwd -P)
+main=$(cd "${PASEO_SOURCE_CHECKOUT_PATH:-$(git rev-parse --path-format=absolute --git-common-dir)/..}" && pwd -P)
+[ "$here" != "$main" ] || { echo "Это основная папка проекта, не рабочее место задачи — отказ." >&2; exit 1; }
+# Имя арендатора портов и проекта docker: своё пространство «<проект>-ws-»,
+# начало имени копии и хеш её полного пути — у двух копий имена не совпадут.
+slug=$(basename "$here" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | cut -c1-20 | sed 's/^-*//; s/-*$//')
+tenant="$PROJECT-ws-${slug:+$slug-}$(printf '%s' "$here" | sha1sum | cut -c1-6)"
+# Чьё это имя: .env копии и папки, из которых подняты контейнеры с ним.
+own=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -1) || true
+dirs=$(docker ps -a --filter "label=com.docker.compose.project=$tenant" \
+       --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
+# Своё — поднятое из этой копии или её подпапки (COMPOSE_FILE=sub/compose.yaml).
+while IFS= read -r d; do
+    case "$d" in
+        "" | "$here" | "$here"/*) ;;
+        *) echo "Проект docker «$tenant» поднят из другой папки ($d) — не трогаю." >&2; exit 1 ;;
+    esac
+done <<< "$dirs"
+
+set_env() {
+    if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
+}
+
+for f in "${SECRETS[@]}"; do
+    [ -e "$f" ] || [ ! -e "$main/$f" ] || cp -a "$main/$f" "$f"
+done
+
+if [ ! -f .env ]; then
+    cp .env.example .env
+    for key in "${NEW_PASSWORDS[@]}"; do set_env "$key" "$(openssl rand -hex 16)"; done
+fi
+
+# Порты и имя проекта — в .env копии: тогда и `docker compose exec …` без
+# `ports run` видит те же номера. Номера живут только здесь, не в git.
+if [ "$own" != "$tenant" ] && { [ -n "$dirs" ] || ports which "$tenant" >/dev/null 2>&1; }; then
+    echo "Арендатор «$tenant» уже есть, а .env этой копии его не знает — не трогаю." >&2; exit 1
+fi
+ports claim --from-compose "$PORTS_FROM" "$tenant" >/dev/null
+while IFS='=' read -r key value; do
+    [ "$key" = BASE_PORT ] || set_env "$key" "$value"
+done < <(ports env "$tenant")
+port=$(sed -n "s/^$APP_PORT_VAR=//p" .env)
+host=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//') || true
+host=${host:-$(hostname)}
+# __APP_ENV__: настройки приложения, которые зависят от адреса, например
+# set_env APP_URL "http://$host:$port"
+
+ports run "$tenant" -- __UP__      # например: docker compose up -d --build --wait
+# __SEED__: сиды, демо или копия данных — если подъём не делает этого сам
+
+echo "Рабочее место $tenant: http://$host:$port"

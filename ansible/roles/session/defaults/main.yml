@@ -1,26 +1,36 @@
 ---
-# Скиллы разработки в одной сессии: два скилла и образец файлов
-# проекта (session/ в этом репозитории, план — session/PLAN.md).
+# Скиллы vps-dev для всех CLI агентов: docs-base, docs-skeleton,
+# project-connect и общие файлы рядом с ними (FORMAT.md, PRINCIPLES.md…);
+# образец файлов проекта — session/sample (план — session/PLAN.md).
 #
-# Зачем. У каждого CLI агента есть каталог пользовательских скиллов:
-# Claude Code — ~/.claude/skills, Codex, Gemini и OpenCode — ~/.agents/skills.
-# Два каталога с одним содержимым разъедутся, поэтому оба — ссылки на
-# каталог в клоне репозитория на машине. Скилл ссылается на образец как
-# ../sample/, значит рядом со skills/ должен лежать sample/ — так и есть
-# в session/.
+# Откуда. Из того, что выкатывается: обвязка присылает session/ вместе с
+# ansible/ в ~/.vps-dev/src (scripts/lib.sh, ansible_pull_run). Правка
+# скилла — PR в vps-dev, на машине она после слияния и выкатки (решение
+# владельца 2026-12-03). Рабочая копия владельца скиллы не раздаёт.
+#
+# Куда. У каждого CLI свой каталог скиллов: Claude Code — ~/.claude/skills,
+# Codex, Gemini и OpenCode — ~/.agents/skills. Каталог — настоящая папка, в
+# ней каждый скилл vps-dev и каждый общий файл — ссылка на свой путь в
+# источнике выкатки. Остальное в папке чужое и не трогается: скиллы Paseo
+# (paseo*, кладёт сам демон при старте), скиллы claude.ai (synced/, .trash/
+# — Claude Code). Скилл vps-dev, которого больше нет в репозитории, уходит:
+# свой узнаётся по ссылке в источник выкатки. Скилл ссылается на образец
+# как ../../sample/ — по ссылке это session/sample источника.
 
-# Клон репозитория на машине — через ~/projects, bind-монтирование
-# /projects (roles/base, projects-dir.yml).
-session_src: /home/{{ base_deploy_user }}/projects/vps-dev/session
+session_src: "{{ session_home }}/.vps-dev/src/session"
 
-# Кому принадлежат ссылки: пользователь, под которым запускаются агенты.
+# Кому принадлежат папки и ссылки: пользователь, под которым запускаются агенты.
 session_user: "{{ base_deploy_user }}"
+session_home: "/home/{{ session_user }}"
+
+# Скиллы Paseo в его npm-пакете — оттуда их ставит сам демон
+# (orchestration-skills, resolveBundledSkillsDir). Роль берёт их отсюда один
+# раз, при переходе, если в прежней папке их не оказалось.
+session_paseo_bundle: /usr/lib/node_modules/@getpaseo/cli/node_modules/@getpaseo/server/dist/server/skills
 
 # Каталоги скиллов CLI, пути от домашнего каталога. Подтверждено
 # документацией 2026-09-10: Claude читает только .claude/skills;
 # Codex, Gemini, OpenCode — .agents/skills (OpenCode ещё и .claude/skills).
-# Обычный каталог на этом месте роль не стирает — откладывает рядом
-# с суффиксом .before-session.
 session_links:
   - name: Claude Code
     path: .claude/skills

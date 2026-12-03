@@ -132,6 +132,18 @@ echo "→ Проверяю, чьи тома сносит уборка Docker"
 "${ROOT_DIR}/scripts/test-docker-gc.sh"
 
 echo ""
+echo "→ Проверяю, какие копии судит сторож диска"
+"${ROOT_DIR}/scripts/test-disk-guard.sh"
+
+echo ""
+echo "→ Проверяю, как роль session раскладывает скиллы"
+"${ROOT_DIR}/scripts/test-session-skills.sh"
+
+echo ""
+echo "→ Проверяю заготовки скилла project-connect"
+"${ROOT_DIR}/scripts/test-project-connect.sh"
+
+echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
 "${ROOT_DIR}/scripts/test-context-handoff.sh"
 
@@ -162,7 +174,9 @@ echo "→ Проверяю, кому из агентов Paseo наблюдат�
 shell_files=()
 while IFS= read -r f; do
     grep -qE '^#!.*(bash|sh)\b' < <(head -n1 "$f") && shell_files+=( "${f#"${ROOT_DIR}/"}" )
-done < <(find "${ROOT_DIR}/scripts" "${ROOT_DIR}/ansible" -type f ! -name '*.j2' | sort)
+done < <(find "${ROOT_DIR}/scripts" "${ROOT_DIR}/ansible" "${ROOT_DIR}/session/skills" \
+             \( -path '*/session/skills/paseo*' -o -path '*/session/skills/synced' -o -path '*/session/skills/.trash' \) -prune \
+             -o -type f ! -name '*.j2' -print | sort)
 
 if docker image inspect koalaman/shellcheck:stable >/dev/null 2>&1 \
    || docker pull -q koalaman/shellcheck:stable >/dev/null 2>&1; then

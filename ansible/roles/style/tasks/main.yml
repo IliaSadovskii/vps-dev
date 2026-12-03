@@ -336,7 +336,7 @@
           | rejectattr('id', 'in', style_paseo_profiles_ours | map(attribute='id') | list) | list)
          + style_paseo_profiles_kept + style_paseo_profiles_ours }}
 
-- name: Свои провайдеры и профили в config.json Paseo
+- name: Свои провайдеры, профили и корень копий в config.json Paseo
   # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
   # перезапуска демона перечитывает его (сессии агентов не рвутся). Демон
   # не запущен — сохранит, применит при старте. От владельца файла.
@@ -361,6 +361,9 @@
     - path: daemon.agentProfiles
       now: "{{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([]) }}"
       want: "{{ style_paseo_profiles_want }}"
+    - path: worktrees.root
+      now: "{{ (style_paseo_now.worktrees | default({}, true)).root | default('') }}"
+      want: "{{ style_paseo_worktrees_root }}"
   loop_control:
     label: "{{ item.path }}"
   when: item.now != item.want

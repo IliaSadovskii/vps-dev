@@ -301,9 +301,13 @@ ansible_pull_run() (
         printf '%s\n' $(printf '%q' "$receipt") > $marker && rm -f $PULL_INCOMPLETE"
 
     say "${name}: Ansible на самой машине — присылаю репозиторий"
+    # session/ — скиллы vps-dev и образец, роль session ставит на них ссылки.
+    # Скиллы Paseo и claude.ai в рабочей копии того, кто выкатывает, — чужие:
+    # их кладут сами Paseo и Claude Code.
     rsync -az --checksum --mkpath --delete --exclude .facts --exclude .ansible --exclude known_hosts \
+        --exclude '/session/skills/paseo*' --exclude /session/skills/synced/ --exclude /session/skills/.trash/ \
         -e "ssh ${opts}" --rsync-path="$receiver" \
-        "${ROOT_DIR}/ansible" "${ROOT_DIR}/servers.yml" "dev@${addr}:${PULL_SRC}/" \
+        "${ROOT_DIR}/ansible" "${ROOT_DIR}/session" "${ROOT_DIR}/servers.yml" "dev@${addr}:${PULL_SRC}/" \
         || die "Не смог прислать репозиторий на ${name}"
 
     # Аргументы playbook — в одну строку, каждый экранирован для удалённой

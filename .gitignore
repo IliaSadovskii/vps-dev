@@ -4,7 +4,9 @@
 .playwright-mcp/
 __pycache__/
 *.pyc
-# Скиллы claude.ai: Claude Code скачивает их сам через ссылку
-# ~/.claude/skills → session/skills, в репозитории им не место; .trash — его корзина.
+# Чужие скиллы: Paseo (paseo*) и claude.ai (synced/, .trash — корзина Claude
+# Code) кладут их сами в ~/.claude/skills и ~/.agents/skills. Раньше эти
+# каталоги были ссылками в session/skills, и чужое оседало в рабочей копии.
+session/skills/paseo*/
 session/skills/synced/
 session/skills/.trash/

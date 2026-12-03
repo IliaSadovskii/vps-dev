@@ -1,24 +1,35 @@
-# Скиллы одной сессии: два каталога CLI — ссылки на session/skills
-# в клоне репозитория. См. defaults/main.yml — зачем так.
+# Скиллы vps-dev в каталогах скиллов CLI: настоящая папка, в ней ссылки на
+# скиллы из источника выкатки. См. defaults/main.yml — зачем так.
 
-- name: Есть ли session/skills в клоне
+- name: Есть ли session/skills в источнике выкатки
   ansible.builtin.stat:
     path: "{{ session_src }}/skills"
   register: session_skills_dir
 
-- name: Клона нет — скиллы не подключаю
+- name: Источника нет — скиллы не подключаю
   ansible.builtin.debug:
-    msg: "{{ session_src }}/skills не найден — ссылки на скиллы не ставлю. Клон репозитория появляется после роли pull."
+    msg: "{{ session_src }}/skills не найден — скиллы не ставлю. Источник присылает выкатка на самой машине (roles/pull), со следующего прогона."
   when: not session_skills_dir.stat.exists
 
-- name: Ссылки на скиллы
+- name: Скиллы vps-dev
   when: session_skills_dir.stat.exists
   block:
 
-    - name: Каталоги CLI, куда ведут ссылки  # noqa: risky-file-permissions
+    - name: Скиллы и общие файлы в источнике
+      ansible.builtin.find:
+        paths: "{{ session_src }}/skills"
+        file_type: any
+        recurse: false
+      register: session_found
+
+    - name: Имена своих
+      ansible.builtin.set_fact:
+        session_names: "{{ session_found.files | map(attribute='path') | map('basename') | sort }}"
+
+    - name: Каталоги CLI, где лежат папки скиллов  # noqa: risky-file-permissions
       # Права не задаём: у существующих каталогов они свои.
       ansible.builtin.file:
-        path: "/home/{{ session_user }}/{{ item.path | dirname }}"
+        path: "{{ session_home }}/{{ item.path | dirname }}"
         state: directory
         owner: "{{ session_user }}"
         group: "{{ session_user }}"
@@ -26,47 +37,133 @@
       loop_control:
         label: "{{ item.name }}"
 
-    - name: Что сейчас на месте ссылок
+    - name: Что сейчас на месте папок скиллов
       ansible.builtin.stat:
-        path: "/home/{{ session_user }}/{{ item.path }}"
+        path: "{{ session_home }}/{{ item.path }}"
       loop: "{{ session_links }}"
       loop_control:
         label: "{{ item.name }}"
       register: session_present
 
-    - name: Обычный каталог на месте ссылки — отложить рядом
-      # Человек мог завести свои скиллы до этой роли. Не стираем.
+    - name: Ссылка на месте папки — заменить папкой, чужое перенести копией
+      # Переходное: раньше весь каталог был ссылкой в рабочую копию
+      # владельца. Скиллы Paseo и claude.ai лежали там же — копируем их в
+      # новую папку, чтобы они не пропали до того, как их переложат сами
+      # Paseo и Claude Code (Paseo — только если хоть один его скилл уже
+      # стоит). Свои не копируем — ниже они станут ссылками. Прежнюю цель
+      # только читаем. От root: cp -a сохраняет владельцев, папке владельца
+      # ставит следующая задача. Скиллов Paseo в прежней цели нет (рабочую
+      # копию уже подтянули на main, где их сняли с учёта) — берём их из
+      # пакета Paseo, откуда их ставит он сам: иначе он не поставит их и при
+      # старте, раз ни одного нет. Команды установки у CLI Paseo нет.
       ansible.builtin.command:
-        argv:
-          - mv
-          - "-n"
-          - "/home/{{ session_user }}/{{ item.item.path }}"
-          - "/home/{{ session_user }}/{{ item.item.path }}.before-session"
+        argv: "{{ ['sh', '-c', session_move, 'sh', session_home ~ '/' ~ item.item.path] + session_names }}"
+      vars:
+        session_move: |
+          set -eu
+          dest="$1"; shift
+          old="$(readlink -f "$dest")"
+          tmp="$dest.vps-dev-new"
+          rm -rf "$tmp"
+          mkdir "$tmp"
+          if [ -d "$old" ]; then
+            for entry in "$old"/* "$old"/.[!.]*; do
+              [ -e "$entry" ] || continue
+              name="$(basename "$entry")"
+              for own in "$@"; do [ "$name" = "$own" ] && continue 2; done
+              cp -a "$entry" "$tmp/"
+            done
+          fi
+          found=""
+          for entry in "$tmp"/paseo*; do [ -e "$entry" ] && found=1; done
+          if [ -z "$found" ]; then
+            for entry in "$PASEO_BUNDLE"/paseo*; do
+              [ -d "$entry" ] || continue
+              cp -R "$entry" "$tmp/"
+              chown -R "$OWNER:$OWNER" "$tmp/$(basename "$entry")"
+              found=1
+            done
+            [ -n "$found" ] || echo "скиллов Paseo нет ни в прежней папке, ни в пакете Paseo"
+          fi
+          rm "$dest"
+          mv "$tmp" "$dest"
+      environment:
+        PASEO_BUNDLE: "{{ session_paseo_bundle }}"
+        OWNER: "{{ session_user }}"
       loop: "{{ session_present.results }}"
       loop_control:
         label: "{{ item.item.name }}"
-      when:
-        - item.stat.exists
-        - not item.stat.islnk
+      when: item.stat.islnk | default(false)
+      register: session_moved
       changed_when: true
 
-    - name: Ссылки на session/skills
+    - name: Сказать, если скиллы Paseo поставить не удалось
+      ansible.builtin.debug:
+        msg: >-
+          Скиллов Paseo нет ни в прежней папке скиллов, ни в пакете Paseo
+          ({{ session_paseo_bundle }}) — переустанови скиллы в настройках Paseo.
+      when: session_moved.results | default([]) | selectattr('stdout', 'defined')
+            | selectattr('stdout', 'search', 'скиллов Paseo нет') | list | length > 0
+
+    - name: Папки скиллов  # noqa: risky-file-permissions
+      # Права не задаём: у существующей папки они свои.
       ansible.builtin.file:
-        src: "{{ session_src }}/skills"
-        dest: "/home/{{ session_user }}/{{ item.path }}"
-        state: link
+        path: "{{ session_home }}/{{ item.path }}"
+        state: directory
         owner: "{{ session_user }}"
         group: "{{ session_user }}"
-        force: true
       loop: "{{ session_links }}"
       loop_control:
         label: "{{ item.name }}"
 
+    - name: Свои скиллы и общие файлы — ссылками в источник
+      ansible.builtin.file:
+        src: "{{ session_src }}/skills/{{ item.1 }}"
+        dest: "{{ session_home }}/{{ item.0.path }}/{{ item.1 }}"
+        state: link
+        owner: "{{ session_user }}"
+        group: "{{ session_user }}"
+        force: true
+      loop: "{{ session_links | product(session_names) | list }}"
+      loop_control:
+        label: "{{ item.0.path }}/{{ item.1 }}"
+
+    - name: Ссылки в папках скиллов
+      ansible.builtin.find:
+        paths: "{{ session_links | map(attribute='path') | map('regex_replace', '^', session_home ~ '/') | list }}"
+        file_type: link
+        recurse: false
+        hidden: true
+      register: session_link_files
+
+    - name: Куда ведут ссылки в папках скиллов
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        follow: false
+        get_checksum: false
+      loop: "{{ session_link_files.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: session_link_stats
+
+    - name: Своих скиллов, которых больше нет в источнике, — убрать
+      # Своя — только ссылка в источник выкатки; чужие ссылки и папки не трогаем.
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ session_link_stats.results | map(attribute='stat')
+                | selectattr('lnk_target', 'defined')
+                | selectattr('lnk_target', 'match', (session_src ~ '/skills/') | regex_escape)
+                | rejectattr('path', 'in', session_wanted) | list }}"
+      vars:
+        session_wanted: "{{ session_links | map(attribute='path') | product(session_names)
+                            | map('join', '/') | map('regex_replace', '^', session_home ~ '/') | list }}"
+      loop_control:
+        label: "{{ item.path }}"
+
     - name: Куда смотреть
       ansible.builtin.debug:
         msg: >-
-          Скиллы одной сессии: {{ session_src }}/skills, ссылки
-          {{ session_links | map(attribute='path') | join(', ') }}.
+          Скиллы vps-dev ({{ session_names | join(', ') }}) — ссылками из
+          {{ session_src }}/skills в {{ session_links | map(attribute='path') | join(', ') }}.
           Образец файлов проекта: {{ session_src }}/sample.
-          {% set moved = session_present.results | selectattr('stat.exists') | rejectattr('stat.islnk') | map(attribute='item.path') | list %}
-          {% if moved %}Прежние каталоги отложены с суффиксом .before-session: {{ moved | join(', ') }}.{% endif %}

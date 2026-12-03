@@ -58,6 +58,12 @@ diskguard_threshold_percent: 80
 # machine/ports.md (roles/style). Брошенное здесь сторож убирает сам.
 diskguard_stands_dir: "{{ base_projects_dir }}/.stands"
 
+# Сюда Paseo кладёт копии рабочих мест задач (его worktrees.root задаёт
+# roles/style): <каталог>/<хеш проекта>/<имя>. Отдельный подкаталог, а не
+# сам .stands: путь вида <корень>/<x>/<y> Paseo считает своим и при
+# архивировании удаляет, а в .stands есть и ручные копии такой глубины.
+diskguard_paseo_dir: "{{ diskguard_stands_dir }}/paseo"
+
 # Копия, в которой ничего не менялось столько часов, без контейнеров и
 # процессов, без несохранённой работы в git, — брошенная.
 diskguard_idle_hours: 24
