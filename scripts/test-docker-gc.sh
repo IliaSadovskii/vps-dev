@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Примеры решений уборки Docker (vps-dev-docker-gc): чьи тома она сносит.
-# План paseo-process, Р6: только тома compose-проектов, чьей папки
-# (com.docker.compose.project.working_dir) больше нет; проект с папкой
-# свои тома держит, даже когда контейнеров нет. Настоящий Docker не
-# вызывается: скрипт ходит в поддельный `docker`, который отвечает из
-# файла состояния и записывает, что снесено.
+# Примеры решений уборки Docker (vps-dev-docker-gc): что она сносит.
+# План paseo-process, Р6: именованные тома проектов не удаляет никогда —
+# ни при исчезнувшей папке, ни в жёстком проходе; контейнеры исчезнувших
+# папок снимает без томов; безымянные тома без контейнеров — через сутки.
+# Настоящий Docker не вызывается: скрипт ходит в поддельный `docker`,
+# который отвечает из файла состояния и записывает, что снесено.
 set -euo pipefail
 
 gc="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ansible/roles/dockergc/files/vps-dev-docker-gc"
@@ -72,11 +72,13 @@ state() {
     printf '{"containers": [%s], "volumes": [%s]}' "$2" "$3" > "$tmp/$1/state.json"
 }
 
-# gc <случай>: один прогон уборки в своём каталоге учёта.
+# gc <случай> [ключи]: один прогон уборки в своём каталоге учёта.
 gc() {
-    FAKE_DOCKER_STATE="$tmp/$1/state.json" DOCKERGC_LOG_FILE="$tmp/$1/log/dockergc.log" \
-        DOCKERGC_VOLUME_GRACE_HOURS=24 PATH="$tmp/bin:$PATH" python3 -I "$gc" > "$tmp/$1/out" 2>&1 \
-        || { echo "  ✖ $1: уборка упала: $(cat "$tmp/$1/out")"; bad=1; }
+    local name=$1
+    shift
+    FAKE_DOCKER_STATE="$tmp/$name/state.json" DOCKERGC_LOG_FILE="$tmp/$name/log/dockergc.log" \
+        DOCKERGC_VOLUME_GRACE_HOURS=24 PATH="$tmp/bin:$PATH" python3 -I "$gc" "$@" > "$tmp/$name/out" 2>&1 \
+        || { echo "  ✖ $name: уборка упала: $(cat "$tmp/$name/out")"; bad=1; }
 }
 
 # later <случай>: прошло больше выдержки с первого наблюдения томов.
@@ -103,6 +105,17 @@ volumes() {
     fi
 }
 
+# containers <случай> <ждём через пробел> <что проверяем>
+containers() {
+    local got
+    count=$((count + 1))
+    got=$(python3 -I -c 'import json,sys; print(" ".join(sorted(c["Id"] for c in json.load(open(sys.argv[1]))["containers"])))' "$tmp/$1/state.json")
+    if [ "$got" != "$2" ]; then
+        echo "  ✖ $1: $3 — ждали контейнеров «$2», осталось «$got»"
+        bad=1
+    fi
+}
+
 case_dir() { mkdir -p "$tmp/$1/log"; }
 
 # 1. Папка проекта есть, контейнеров нет — тома остаются сколько угодно.
@@ -113,56 +126,50 @@ state live "" "$(volume proj-work_data proj-work)"
 gc live; later live; gc live; later live; gc live
 volumes live "proj-work_data" "папка есть, контейнеров нет"
 
-# 2. Папки нет, контейнеров нет — тома уходят после прежней выдержки.
+# 2. Папки нет, контейнеров нет — именованные тома проекта остаются.
 case_dir gone; mkdir "$tmp/gone/proj-done"
 state gone "$(container c2 proj-done "$tmp/gone/proj-done" proj-done_data)" "$(volume proj-done_data proj-done), $(volume proj-done_cache proj-done)"
 gc gone
 rmdir "$tmp/gone/proj-done"
 state gone "" "$(volume proj-done_data proj-done), $(volume proj-done_cache proj-done)"
-gc gone
-volumes gone "proj-done_cache proj-done_data" "папки нет — до выдержки тома ждут"
-later gone; gc gone
-volumes gone "" "папки нет — после выдержки тома снесены"
+gc gone; later gone; gc gone; later gone; gc gone
+volumes gone "proj-done_cache proj-done_data" "папки нет, контейнеров нет"
 
-# 3. Папка проекта неизвестна (контейнеров при уборке не было) — тома остаются.
-case_dir unknown
-state unknown "" "$(volume proj-old_data proj-old)"
-gc unknown; later unknown; gc unknown
-volumes unknown "proj-old_data" "папка проекта неизвестна"
-
-# 4. Метка vps-dev.keep держит том и без папки.
-case_dir keep; mkdir "$tmp/keep/proj-done"
-state keep "$(container c4 proj-done "$tmp/keep/proj-done" proj-done_db)" "$(volume proj-done_db proj-done keep), $(volume proj-done_tmp proj-done)"
-gc keep
-rmdir "$tmp/keep/proj-done"
-state keep "" "$(volume proj-done_db proj-done keep), $(volume proj-done_tmp proj-done)"
-gc keep; later keep; gc keep
-volumes keep "proj-done_db" "метка vps-dev.keep"
-
-# 5. Контейнер осиротевшего проекта: папки нет — контейнер и тома сразу.
+# 3. Контейнер исчезнувшей папки снимается сразу, его именованные тома остаются.
 case_dir orphan
-state orphan "$(container c5 proj-gone "$tmp/orphan/nowhere" proj-gone_data exited)" "$(volume proj-gone_data proj-gone), $(volume proj-work_data proj-work)"
+state orphan "$(container c5 proj-gone "$tmp/orphan/nowhere" proj-gone_data exited)" "$(volume proj-gone_data proj-gone)"
 gc orphan
-volumes orphan "proj-work_data" "контейнер проекта без папки"
+containers orphan "" "контейнер исчезнувшей папки"
+volumes orphan "proj-gone_data" "тома контейнера исчезнувшей папки"
+later orphan; gc orphan
+volumes orphan "proj-gone_data" "тома контейнера исчезнувшей папки и через сутки"
 
-# 6. Две копии с одним именем проекта: папка одной жива — тома остаются.
-case_dir twins; mkdir "$tmp/twins/a" "$tmp/twins/b"
-state twins "$(container c6 proj-twin "$tmp/twins/a" proj-twin_data), $(container c7 proj-twin "$tmp/twins/b" proj-twin_data)" "$(volume proj-twin_data proj-twin)"
+# 4. Одно имя проекта в копии и в основной папке: копию убрали — контейнер
+#    копии снят, тома (общие с основной папкой) остаются.
+case_dir twins; mkdir "$tmp/twins/main"
+state twins "$(container c6 proj-twin "$tmp/twins/main" proj-twin_db), $(container c7 proj-twin "$tmp/twins/copy" proj-twin_db exited)" "$(volume proj-twin_db proj-twin)"
 gc twins
-rmdir "$tmp/twins/a"
-state twins "" "$(volume proj-twin_data proj-twin)"
+containers twins "c6" "контейнер копии снят, основной — нет"
+state twins "" "$(volume proj-twin_db proj-twin)"
 gc twins; later twins; gc twins
-volumes twins "proj-twin_data" "у проекта жива одна из папок"
+volumes twins "proj-twin_db" "тома проекта после удаления копии"
 
-# 7. Тома без проекта compose: именованный руками не трогается никогда,
-#    безымянный без контейнера уходит после выдержки (как у prune самого Docker).
+# 5. Жёсткий проход сторожа диска: именованные тома проекта без папки остаются.
+case_dir hard
+state hard "$(container c8 proj-hard "$tmp/hard/nowhere" proj-hard_data exited)" "$(volume proj-hard_data proj-hard)"
+gc hard --hard; later hard; gc hard --hard
+volumes hard "proj-hard_data" "жёсткий проход"
+
+# 6. Тома без контейнера: именованный руками и метка vps-dev.keep остаются,
+#    безымянные (с меткой проекта и без) уходят через сутки.
 case_dir bare
 anon=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-state bare "" "$(volume hand-made), $(volume $anon)"
+anon2=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+state bare "" "$(volume hand-made), $(volume proj-keep_db proj-keep keep), $(volume $anon), $(volume $anon2 proj-work)"
 gc bare
-volumes bare "$anon hand-made" "безымянный том до выдержки ждёт"
+volumes bare "$anon $anon2 hand-made proj-keep_db" "безымянные до выдержки ждут"
 later bare; gc bare
-volumes bare "hand-made" "безымянный том после выдержки снесён, именованный руками остался"
+volumes bare "hand-made proj-keep_db" "безымянные после выдержки снесены"
 
 if [ "$bad" -ne 0 ]; then
     exit 1
