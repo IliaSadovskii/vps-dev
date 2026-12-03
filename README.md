@@ -392,9 +392,10 @@ Codex, Gemini и OpenCode на уровне пользователя, то ес�
 профилями ролей: выкатка заводит в `~/.paseo/config.json` профили
 «Исполнитель», «Ревьюер», «Исследователь» (модель и режим — как у мастера,
 `style_paseo_model` в роли style, системный промпт — правила роли из тех же
-шаблонов) и провайдера `claude-executor` — тот же Claude с переменной
-`VPS_DEV_AGENT_ROLE=executor`, по ней хук `context-handoff` узнаёт
-исполнителя. Пишет их сам Paseo (`paseo daemon config set`): он проверяет
+шаблонов) и двух провайдеров — тот же Claude с добавкой: `claude-executor`
+с переменной `VPS_DEV_AGENT_ROLE=executor` (по ней хук `context-handoff`
+узнаёт исполнителя) и `claude-reviewer` без инструментов правки (Edit,
+Write, NotebookEdit; Bash остаётся). Пишет их сам Paseo (`paseo daemon config set`): он проверяет
 файл и применяет без перезапуска демона; чужие профили и провайдеры
 остаются как были. Ревьюер и исследователь в Claude Code — ещё и свои типы
 субагентов (`~/.claude/agents/reviewer.md`, `researcher.md`, тоже пишет

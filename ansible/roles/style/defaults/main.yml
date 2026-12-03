@@ -136,33 +136,44 @@ style_context_handoff_step: 100000
 # модель, режим и системный промпт; create_agent берёт их из list_profiles
 # (параметра «профиль» у него нет). Промпт дописывается к системному
 # промпту Claude Code, общий CLAUDE.md агент читает как обычно. Выкатка
-# правит в ~/.paseo/config.json только свои профили (по id) и своего
-# провайдера — через `paseo daemon config set`: Paseo сам проверяет файл
+# правит в ~/.paseo/config.json только свои профили (по id) и своих
+# провайдеров — через `paseo daemon config set`: Paseo сам проверяет файл
 # и применяет его без перезапуска демона, остальное в файле не трогается.
 # Модель и режим — как у мастера; модель сменилась — правь здесь.
 style_paseo_home: "{{ paseo_home | default('/home/' ~ style_user ~ '/.paseo') }}"
 style_paseo_model: claude-opus-5-5
 style_paseo_mode: bypassPermissions
 
-# Исполнителю нужен признак для хука context-handoff, а переменных
-# окружения у профиля нет — они есть у провайдера. Поэтому профиль
-# исполнителя идёт через своего провайдера: тот же Claude плюс переменная.
-# Имя и значение переменной зашиты в хуке (ROLE_ENV).
-style_paseo_executor_provider: claude-executor
-style_paseo_executor_env:
-  VPS_DEV_AGENT_ROLE: executor
+# Свои провайдеры Paseo — тот же Claude с добавкой, которой у профиля нет.
+# Исполнителю — переменная окружения: признак для хука context-handoff
+# (имя и значение зашиты в хуке, ROLE_ENV). Ревьюеру — запрет инструментов
+# правки (disallowedTools Claude Code); Bash остаётся — он нужен ревьюеру
+# для git diff, запросов к стенду и чтения, так что запрет — от ошибки, а
+# не от умысла.
+style_paseo_providers:
+  claude-executor:
+    extends: claude
+    label: Claude — исполнитель
+    description: Claude Code с признаком исполнителя для хука context-handoff
+    env:
+      VPS_DEV_AGENT_ROLE: executor
+  claude-reviewer:
+    extends: claude
+    label: Claude — ревьюер
+    description: Claude Code без инструментов правки (Edit, Write, NotebookEdit)
+    disallowedTools: [Edit, Write, NotebookEdit]
 
 style_paseo_profiles:
   - id: vps-dev-executor
     name: Исполнитель
-    provider: "{{ style_paseo_executor_provider }}"
+    provider: claude-executor
     prompt: part-executor.md.j2
     notes: >-
       Кусок задачи по заданию мастера: код, тесты, коммиты в ветку задачи.
       Запускай в своём worktree (create_workspace).
   - id: vps-dev-reviewer
     name: Ревьюер
-    provider: claude
+    provider: claude-reviewer
     prompt: part-reviewer.md.j2
     notes: >-
       Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,

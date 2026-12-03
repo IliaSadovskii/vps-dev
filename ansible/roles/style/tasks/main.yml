@@ -227,7 +227,7 @@
   register: style_paseo_raw
   when: style_paseo_config.stat.exists
 
-- name: Текущие профили и провайдер исполнителя
+- name: Текущие профили и провайдеры Paseo
   ansible.builtin.set_fact:
     style_paseo_now: >-
       {{ (style_paseo_raw.content | b64decode | from_json)
@@ -255,7 +255,7 @@
   loop_control:
     label: "{{ item.name }}"
 
-- name: Провайдер исполнителя и профили в config.json Paseo
+- name: Свои провайдеры и профили в config.json Paseo
   # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
   # перезапуска демона перечитывает его (сессии агентов не рвутся). Демон
   # не запущен — сохранит, применит при старте. От владельца файла.
@@ -270,24 +270,18 @@
       - "{{ item.path }}"
       - "{{ item.want | to_json }}"
   # Провайдеры Paseo задаёт только целиком (ключи у них свои): чужие —
-  # из файла как есть, свой — заново.
+  # из файла как есть, свои — заново.
   loop:
     - path: agents.providers
       now: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true) }}"
       want: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true)
-                | combine({style_paseo_executor_provider: style_paseo_executor_provider_def}) }}"
+                | combine(style_paseo_providers) }}"
     - path: daemon.agentProfiles
       now: "{{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([]) }}"
       want: "{{ style_paseo_profiles_want }}"
   loop_control:
     label: "{{ item.path }}"
   when: item.now != item.want
-  vars:
-    style_paseo_executor_provider_def:
-      extends: claude
-      label: Claude — исполнитель
-      description: Claude Code с признаком исполнителя для хука context-handoff
-      env: "{{ style_paseo_executor_env }}"
   become: true
   become_user: "{{ style_user }}"
   changed_when: true
