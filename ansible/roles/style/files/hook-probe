@@ -9,10 +9,13 @@ Claude Code может поменять формат журнала или ра�
 установленный хук на входе, собранном по свежим пригодным журналам субагентов
 за неделю (context-handoff — до трёх самых свежих, guard-decisions — по самому
 свежему), и печатает одну строку:
-    ok: …      хук сработал как надо (context-handoff — хотя бы на одном из трёх);
-    silent: …  журнал нашёлся, а хук не сработал (context-handoff — ни на одном);
-    moved: …   журналы есть, а нужной раскладки нет;
-    skip: …    проверить нечем (хука нет, субагентов за неделю не было).
+    ok: …      хук сработал как надо (context-handoff — хотя бы на одном из трёх;
+               не сработал на более свежих — их число в той же строке);
+    silent: …  журнал нашёлся, а хук не сработал (context-handoff — ни на одном
+               из трёх и хотя бы на одном ответил и промолчал);
+    moved: …   журналы есть, а нужной раскладки нет (только guard-decisions);
+    skip: …    проверить нечем (хука нет, субагентов за неделю не было, хук ни
+               разу не ответил за отведённое время).
 silent и moved валят выкатку в конце (post_tasks site.yml), skip — нет.
 Журналы только читаются; хук идёт с временным HOME, что нужно изменить —
 копируется во временный каталог. Вход, который Claude Code передаёт хуку,
@@ -85,14 +88,14 @@ def context_handoff(hook, home):
 
     Пробуем до TRIES самых свежих таких журналов и ждём напоминания хотя бы на
     одном: слово usage бывает и в журнале, где записи assistant с usage ещё нет,
-    и один такой журнал — не смена формата.
+    и один такой журнал — не смена формата. Не ответил за TIMEOUT — не ответ:
+    сигнал он не отменяет и сам сигналом не становится.
     """
     journals = fresh(home + "/.claude/projects/*/*/subagents/agent-*.jsonl")
     if not journals:
-        if fresh(home + "/.claude/projects/*/*.jsonl"):
-            return "moved: журналы сессий за неделю есть, а журналов <сессия>/subagents/agent-<id>.jsonl нет"
-        return "skip: за неделю не было ни сессий, ни субагентов"
-    tried, unread, timed_out = [], 0, False
+        # Сессии без субагентов за неделю — обычное дело, а не смена раскладки.
+        return "skip: за неделю не было субагентов"
+    failed, hung, unread = [], 0, 0  # failed — журналы, где хук не сработал; из них hung — не ответил
     for path in journals:
         try:
             if not has_usage(path):
@@ -100,23 +103,26 @@ def context_handoff(hook, home):
         except OSError:
             unread += 1
             continue
-        tried.append(path)
         got = reminded(hook, path)
         if got:
-            return "ok: " + path
-        if got is None:
-            timed_out = True
-        if len(tried) == TRIES:
+            if not failed:
+                return "ok: " + path
+            stuck = f", из них не ответил за {TIMEOUT} с: {hung}" if hung else ""
+            return f"ok: {path} — на более свежих журналах хук не сработал: {len(failed)}{stuck}"
+        failed.append(path)
+        hung += got is None
+        if len(failed) == TRIES:
             break
-    if not tried:
+    if not failed:
         if unread:
             return f"skip: в прочитанных журналах нет usage, не прочитано: {unread}"
         return "silent: ни в одном журнале субагента за неделю нет записей usage — хук не узнает размер контекста"
-    if timed_out:
+    if hung == len(failed):
         return f"skip: хук не ответил за {TIMEOUT} с"
-    return (f"silent: хук не нашёл размер контекста ни в одном из свежих журналов (проверено: {len(tried)}) — "
-            "формат журнала или раскладка <сессия>/subagents/agent-<id>.jsonl поменялись, передачи по порогу "
-            "не будет: " + ", ".join(tried))
+    stuck = f", из них не ответил за {TIMEOUT} с: {hung}" if hung else ""
+    return (f"silent: хук не нашёл размер контекста ни в одном из свежих журналов (проверено: {len(failed)}{stuck}) "
+            "— формат журнала или раскладка <сессия>/subagents/agent-<id>.jsonl поменялись, передачи по порогу "
+            "не будет: " + ", ".join(failed))
 
 
 def task_record(journal):
