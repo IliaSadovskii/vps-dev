@@ -132,6 +132,10 @@ echo "→ Проверяю решения сторожа баз"
 "${ROOT_DIR}/scripts/test-guard.sh"
 
 echo ""
+echo "→ Проверяю, чьи тома не сносит уборка Docker"
+"${ROOT_DIR}/scripts/test-docker-gc.sh"
+
+echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
 "${ROOT_DIR}/scripts/test-context-handoff.sh"
 
