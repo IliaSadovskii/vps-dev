@@ -1,55 +1,264 @@
 #!/usr/bin/env bash
-# Сторож команд, которые стирают базу или уводят artisan в чужое окружение.
-# Повод: 2026-09-21 config:cache и 2026-10-02 migrate:fresh --env=testing
-# стёрли базу общего стенда listate-crm. Такие команды запускает человек сам,
-# кроме удаления тестовых баз CRM — см. crm_test_db.
-# Защита от ошибки агента, а не от умысла. Примеры решений — scripts/test-guard.sh.
-input=$(cat)
-cmd=$(jq -r '.tool_input.command // empty' <<<"$input")
-[ -z "$cmd" ] && exit 0
-cwd=$(jq -r '.cwd // empty' <<<"$input")
-# Перевод строки — как пробел: иначе grep видит команду по кускам.
-low=$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]' | tr '\n' ' ' | sed -E 's/[[:space:]]+$//')
+# Сторож данных защищённых стендов: не даёт агенту стереть базу или тома
+# стенда из списка /etc/vps-dev/guard-destructive-db.conf (пишет выкатка из
+# style_guard_protected_stands роли style; имён стендов в скрипте нет).
+# Всё остальное — стенды задач, окружения тестов, тестовые базы — агент
+# стирает сам: решение владельца 2026-12-03. До него сторож запрещал почти
+# любое стирание и не дал убрать тома брошенных стендов.
+#
+# Запрет — когда команда стирает (тома docker, compose down -v, SQL через
+# psql/dropdb/pg_restore, artisan migrate:fresh и родня, make fresh) и при
+# этом задевает защищённый стенд:
+#   - назван его compose-проект, контейнер или том;
+#   - команда берёт цель из папки (docker compose, make, artisan), а папка —
+#     его: рабочий каталог, cd, -C, путь к compose-файлу. Папка стенда — та,
+#     где имя проекта даёт имя папки, `name:` compose-файла или
+#     COMPOSE_PROJECT_NAME в .env; копия его репозитория — тоже, пока её
+#     compose-файл называет проект так же;
+#   - цели в тексте нет: тома или стенд берутся из вывода другой команды
+#     (xargs, $(…)), проект, контейнер или том назван переменной, либо это
+#     docker volume prune -a — он уносит именованные тома всех погашенных
+#     стендов. docker system prune --volumes и docker volume prune без -a
+#     трогают только безымянные тома (справка Docker 29) и разрешены.
+#
+# Отдельно — другая машина: стирающее через ssh, DOCKER_HOST, docker -H или
+# --context, адрес базы не этой машины — отказ при любом списке. Решение
+# владельца — про стенды и тестовые базы этой машины, про остальные (бой в
+# том числе) он не решал, и там такие команды запускает он сам.
+#
+# Правил про artisan config:cache/optimize и --env больше нет. Поводы были:
+# 2026-09-21 кэш конфига увёл тесты в базу стенда, 2026-10-02
+# migrate:fresh --env=testing стёр её. Тот стенд стал окружением тестов и под
+# защиту не попадает, а до данных защищённых стендов такая команда из папки
+# кода сегодня не дотягивается: у окружения тестов и у защищённого стенда
+# разные сети docker, и кэш конфига, собранный в одном, в другом базу не
+# находит; сами проекты тоже держат свои запреты. Сломать стенд до сброса
+# кэша такая команда может — это правило проекта, не дело сторожа данных.
+#
+# Защита от ошибки агента, а не от умысла: порт базы стенда на хосте, SQL из
+# файла и bash -c сторож не разбирает. Примеры решений —
+# scripts/test-guard.sh.
 
-deny() {
-  echo "Заблокировано сторожем (guard-destructive-db): $1. Такие команды запускает владелец сам — попроси его." >&2
+refuse() {
+  echo "Заблокировано сторожем (guard-destructive-db): $1" >&2
   exit 2
 }
 
+# Сторож, не разобравший запрос, не знает, что за команда: отказ, а не пропуск.
+broken() {
+  refuse "сторож не разобрал запрос ($1) и не знает, что за команда, — не пускает никакую. Скажи владельцу: сторож чинят, а не обходят."
+}
+
+input=$(cat)
+command -v jq >/dev/null 2>&1 || broken "нет jq"
+[[ "$input" =~ [^[:space:]] ]] || broken "вход хука пуст"
+cmd=$(jq -r 'if type == "object" then .tool_input.command // empty else error("не объект") end' <<<"$input" 2>/dev/null) \
+  || broken "вход хука — не JSON-объект"
+[ -z "$cmd" ] && exit 0
+cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null) || broken "рабочий каталог в запросе не читается"
+# Перевод строки — как пробел: иначе grep видит команду по кускам.
+flat=$(printf '%s' "$cmd" | tr '\n' ' ' | sed -E 's/[[:space:]]+$//')
+low=$(tr '[:upper:]' '[:lower:]' <<<"$flat")
+conf=${GUARD_DESTRUCTIVE_DB_CONF:-/etc/vps-dev/guard-destructive-db.conf}
+
 has() { grep -Eq "$1" <<<"$low"; }
 
-# Тестовые базы CRM агент удаляет сам (выбор владельца 2026-11-06). Разрешён
-# только список: вся команда — одно удаление базы с именем из тестовых, в
-# тестовом Postgres CRM на этой машине. Всё, что не подошло, идёт под запрет ниже.
-crm_test_db() {
-  local name='(listate_test[a-z0-9_]*|bench[a-z0-9_]*|[a-z0-9_]+_volume|agency_[0-9a-f]{32})'
-  local client='( -u [a-z0-9_]+| -d [a-z0-9_]+| -q| -at)*'
-  local psql="psql$client -c ['\"]drop database (if exists )?\"?$name\"?( with \\(force\\))?;?['\"]"
-  local dropdb="dropdb( -u [a-z0-9_]+| --if-exists| --force| -f)* $name"
-  has "^docker exec( -[a-z]+)* listate-([a-z]-)?postgres-1 ($psql|$dropdb)\$" && return 0
-  case "$cwd" in
-    /projects/listate-crm|/projects/listate-crm/*|/projects/.stands/listate-crm-*)
-      has "^docker compose exec( -[a-z]+)* postgres ($psql|$dropdb)\$" && return 0 ;;
-  esac
+# --- Что команда стирает -----------------------------------------------------
+
+what=''    # первое найденное — в текст отказа
+volumes=''  # стирает тома средствами docker: цель — названные тома или проект
+prune=''
+note() { what=${what:-$1}; }
+
+# Чем кончается слово команды: пробел, конец, разделитель, скобка, кавычка,
+# перенаправление.
+end='([[:space:];&|)<>"'\''`]|$)'
+if has "docker[^|;&]*volume[[:space:]]+(rm|remove)$end"; then
+  note "docker volume rm удаляет тома"; volumes=1
+fi
+if has "(docker|compose)[^|;&]*[[:space:]]down[[:space:]]([^|;&]*[[:space:]])?(-[a-z]*v[a-z]*|--volumes)$end"; then
+  note "docker compose down -v удаляет тома стенда"; volumes=1
+fi
+if has "docker[^|;&]*volume[[:space:]]+prune[^|;&]*([[:space:]]-[a-z]*a[a-z]*$end|--all|all=)"; then
+  note "docker volume prune -a удаляет именованные тома всех погашенных стендов"; prune=1
+fi
+if has '(psql|pg_|dropdb)' && has '(drop[[:space:]]+(table|schema|database|owned)|truncate[[:space:]]|dropdb|pg_restore[^|;&]*(--clean|-c))'; then
+  note "SQL стирает таблицы или базу"
+fi
+if has 'artisan' && has '(migrate:(fresh|reset|rollback|refresh)|db:wipe|db:seed[^|;&]*--force)'; then
+  note "команда artisan стирает или откатывает базу"
+fi
+if has "(^|[;&|({[:space:]])make[[:space:]]+([^|;&]*[[:space:]])?fresh$end"; then
+  note "make fresh пересоздаёт базу"
+fi
+[ -z "$what" ] && exit 0
+
+# --- Другая машина -----------------------------------------------------------
+
+# До списка стендов: он про эту машину. Своя — localhost, 127.x, ::1, сокет.
+# Имя без точки сторож от чужой машины не отличит (tailnet, ~/.ssh/config),
+# поэтому базу своего стенда стирают без адреса, из её контейнера.
+elsewhere() {
+  refuse "$what, а команда идёт на другую машину ($1). Решение владельца — про стенды и тестовые базы этой машины; на другой такие команды запускает владелец сам — попроси его. Базу своего стенда стирай без адреса, из её контейнера: docker compose exec <служба базы> dropdb …"
+}
+has '(^|[;&|({[:space:]])ssh[[:space:]]' && elsewhere "ssh"
+
+# Значение ключа: до пробела, кавычки или разделителя.
+value='["'\'']?[^[:space:];&|"'\'']*'
+while read -r context; do
+  [ -z "$context" ] || [ "$context" = default ] || elsewhere "docker --context $context"
+done < <(grep -oE -e "--context[[:space:]=]+$value" <<<"$low" | sed -E "s/^--context[[:space:]=]+[\"']?//")
+
+# Адреса: DOCKER_HOST, PGHOST, --host, -h клиента базы, docker -H (заглавная —
+# по исходной команде), postgres://. От адреса остаётся имя машины.
+while read -r address; do
+  host=$(sed -E 's#^(tcp|https?|postgres(ql)?)://##; /^unix:/!{ s#[/?].*$##; s#^.*@##; s#^(\[[^]]*\]|[^:]*):[0-9]+$#\1# }' <<<"$address")
+  [ -z "$host" ] || [[ "$host" =~ ^(localhost|127(\.[0-9]+){1,3}|\[?::1\]?|/.*|unix://.*)$ ]] \
+    || elsewhere "адрес $host"
+done < <(
+  grep -oE -e "(docker_host=|pghost=|--host[[:space:]=]+)$value" <<<"$low" | sed -E "s/^(docker_host=|pghost=|--host[[:space:]=]+)[\"']?//"
+  grep -oE "(psql|pg_[a-z]+|dropdb)[^|;&]*[[:space:]]-h[[:space:]=]*$value" <<<"$low" | sed -E "s/.*[[:space:]]-h[[:space:]=]*[\"']?//"
+  grep -oE "(^|[;&|({[:space:]])docker([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+-H[[:space:]=]*$value" <<<"$flat" | sed -E "s/.*-H[[:space:]=]*[\"']?//" | tr '[:upper:]' '[:lower:]'
+  grep -oE "postgres(ql)?://[^[:space:]\"']*" <<<"$low"
+)
+
+# --- Защищённые стенды -------------------------------------------------------
+
+# Нет списка — сторож не знает, что беречь: молча пустить всё было бы хуже.
+# Каталог или нечитаемый файл на его месте — то же самое.
+if [ ! -f "$conf" ] || [ ! -r "$conf" ]; then
+  refuse "$what, а списка защищённых стендов нет ($conf) — его кладёт выкатка роли style. Скажи владельцу."
+fi
+
+declare -A stand=()
+# || [ -n "$name" ]: последняя строка без перевода строки — тоже стенд.
+while read -r name label || [ -n "$name" ]; do
+  case "$name" in '' | '#'*) continue ;; esac
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]] \
+    || refuse "$what, а в списке защищённых стендов ($conf) строка «$name» — не имя compose-проекта. Скажи владельцу."
+  stand[$name]=${label:-$name}
+done <"$conf"
+[ "${#stand[@]}" -eq 0 ] && exit 0
+
+# deny <как задевает> <проект> [совет]: команда задевает стенд этого проекта.
+deny() {
+  refuse "$what, а $1 «${stand[$2]}» (проект $2). Его данные стирает только владелец сам — попроси его. Остальные стенды и тестовые базы стирай сам; сторож читает команду целиком — стирание своего стенда не склеивай с командами про защищённый.${3:+ $3}"
+}
+
+# --- Цели не видно -----------------------------------------------------------
+
+# Под удар попадает любой стенд списка — в отказе названы все.
+all=$(printf '%s\n' "${stand[@]}" | sort -u | sed 's/.*/«&»/' | paste -sd';' | sed 's/;/, /g')
+explicit="Назови стенд или тома явно: docker compose -p <стенд> down -v, docker volume rm <том> …; данные защищённого стенда стирает только владелец сам."
+
+[ -n "$prune" ] && refuse "$what — уйдут и тома защищённого стенда, когда он погашен: $all. $explicit"
+if [ -n "$volumes" ] && has '(xargs|\$\(|`)'; then
+  refuse "$what, а цель берётся из вывода другой команды: сторож не видит, не попадёт ли в неё защищённый стенд — $all. $explicit"
+fi
+if has 'docker[^|;&]*[[:space:]]exec([[:space:]]+-[^[:space:]]+)*[[:space:]]+["'\'']?(\$\(|`)'; then
+  refuse "$what, а контейнер берётся из вывода другой команды: сторож не видит, не окажется ли им контейнер защищённого стенда — $all. Назови контейнер явно; данные защищённого стенда стирает только владелец сам."
+fi
+
+# Цель — переменная или подстановка: проект (-p, COMPOSE_PROJECT_NAME, ports
+# run), контейнер (docker exec, run) или том (docker volume rm) назван не
+# именем. Так пишут массовую уборку — while read, for, xargs -I{} — и она
+# дойдёт до защищённого стенда; список в for — та же переменная. Имя базы,
+# пароль или путь в переменной — не цель: у контейнера нет «=», «:» и «/».
+var='(\$|\{\}|`)'
+word='[^[:space:];&|]*'
+opts='([[:space:]]+(-[euw]|--(env|user|workdir|env-file|name|network))[[:space:]]+[^[:space:]]+|[[:space:]]+-[^[:space:]]+)*'
+if has "compose[^|;&]*[[:space:]](-p|--project-name)[[:space:]=]*$word$var" \
+  || has "(compose_project_name=|ports[[:space:]]+run[[:space:]]+)$word$var" \
+  || has "docker[^|;&]*volume[[:space:]]+(rm|remove)[[:space:]][^|;&]*$var" \
+  || has "docker[^|;&]*[[:space:]](exec|run)${opts}[[:space:]]+[\"']?[^[:space:]=:/;&|]*${var}[^[:space:]=:/;&|\"']*[\"']?(\$|[[:space:];&|])"; then
+  refuse "$what, а цель — переменная или подстановка: сторож не видит, не окажется ли ею защищённый стенд — $all. Назови проект, контейнер или том явно, по имени (несколько стендов — командами через &&); данные защищённого стенда стирает только владелец сам."
+fi
+
+# --- Назван проект, контейнер или том ----------------------------------------
+
+# Где имя проекта стоит явно (ports run, -p, COMPOSE_PROJECT_NAME), оно
+# сверяется точно: стенд задачи myapp-t16 — не myapp. В остальном тексте имя
+# проекта — начало имени его контейнера (myapp-db-1) или тома (myapp_data,
+# myapp-app_data), поэтому там хватает начала; контейнер или том стенда
+# myapp-t16, названный так, сторож от защищённого не отличит — такой стенд
+# убирают целиком: docker compose -p myapp-t16 down -v.
+at='(ports[[:space:]]+run[[:space:]]+|(^|[[:space:]])(-p|--project-name)[[:space:]=]*|compose_project_name=)["'\'']?[a-z0-9][a-z0-9_-]*'
+while read -r name; do
+  [ -n "$name" ] && [ -n "${stand[$name]:-}" ] && deny "проект назван прямо:" "$name"
+done < <(grep -oE "$at" <<<"$low" | sed -E "s/^[[:space:]]*(ports[[:space:]]+run|-p|--project-name|compose_project_name)[[:space:]=]*[\"']?//")
+rest=$(sed -E "s/$at/ /g" <<<"$low")
+for name in "${!stand[@]}"; do
+  grep -Eq "(^|[^a-z0-9_/-])$name([^a-z0-9]|\$)" <<<"$rest" \
+    && deny "в команде назван проект, контейнер или том стенда" "$name"
+done
+
+# --- Команда берёт цель из папки ---------------------------------------------
+
+# docker exec <контейнер> и docker volume rm <том> от папки не зависят.
+# Остальное — зависит, даже с чужим проектом в -p или ports run: compose
+# читает файлы папки, а в них тома бывают с жёстким именем, и Makefile стенда
+# сам решает, в какой проект идти. Поэтому стенд с другим именем из папки
+# защищённого (и из её копии) не гасят — только со стороны.
+has '(compose|(^|[;&|({[:space:]])make[[:space:]])' || ! has 'docker' || exit 0
+aside="Стенд с другим именем гаси не из этой папки: cd / && docker compose -p <стенд> down -v."
+
+# Папка стенда: имя проекта даёт имя самой папки, name: compose-файла или .env.
+stand_of_dir() {
+  local dir file name
+  dir=$(realpath -m -- "$1" 2>/dev/null) || dir=$1
+  while [ -n "$dir" ] && [ "$dir" != / ]; do
+    name=${dir##*/}
+    name=${name,,}
+    [ -n "$name" ] && [ -n "${stand[$name]:-}" ] && { echo "$name"; return 0; }
+    for file in compose.yaml compose.yml docker-compose.yaml docker-compose.yml .env; do
+      [ -f "$dir/$file" ] && [ -r "$dir/$file" ] || continue
+      while read -r name; do
+        name=${name,,}
+        [ -n "$name" ] && [ -n "${stand[$name]:-}" ] && { echo "$name"; return 0; }
+      done < <(sed -nE "s/^(name:[[:space:]]*|COMPOSE_PROJECT_NAME=)[\"']?([A-Za-z0-9_-]+).*/\2/p" "$dir/$file")
+    done
+    dir=${dir%/*}
+  done
   return 1
 }
 
-if has 'artisan'; then
-  has '(migrate:(fresh|reset|rollback|refresh)|db:wipe|db:seed[^|;&]*--force)' && deny "команда artisan стирает или откатывает базу"
-  has '(config:cache|[[:space:]]optimize([^:a-z]|$))' && deny "кэш конфига увёл тесты в боевую базу 2026-09-21"
-  has 'artisan[^|;&]*--env([= ])' && deny "artisan с --env берёт .env стенда, если файла окружения нет"
-fi
+# targets <ключи> <разделитель>: что стоит в команде после cd, -C и подобных.
+# По исходной команде, не по $low: -C — не -c, а путь нужен как есть.
+targets() {
+  grep -oE "(^|[;&|({[:space:]])($1)$2[\"']?[^;&|)[:space:]\"']*" <<<"$flat" \
+    | sed -E "s/^[;&|({[:space:]]*($1)[[:space:]=]*[\"']?//"
+}
 
-has '(^|[;&|[:space:]])make[[:space:]]+([^|;&]*[[:space:]])?fresh([[:space:]]|$)' && deny "make fresh пересоздаёт базу стенда"
+# within <откуда> <путь>: путь из команды — полный.
+within() {
+  case "$2" in
+    \~ | \~/*) echo "$HOME${2#\~}" ;;
+    /*) echo "$2" ;;
+    *) echo "$1/$2" ;;
+  esac
+}
 
-if has '(psql|pg_|dropdb)' && ! crm_test_db; then
-  has '(drop[[:space:]]+(table|schema|database|owned)|truncate[[:space:]]|dropdb|pg_restore[^|;&]*(--clean|-c))' && deny "SQL стирает таблицы или базу (тестовую базу CRM — listate_test*, bench*, *_volume, agency_<hex> — удаляй одной командой: docker exec listate[-<полоса>]-postgres-1 dropdb -U <пользователь> <имя> или из папки CRM docker compose exec postgres dropdb …; make clean-test убирает всё сразу; агентство контура — в консоли платформы)"
-fi
-
-has 'docker[^|;&]*(volume[[:space:]]+(rm|prune)|system[[:space:]]+prune)' && deny "удаление томов docker уносит базу"
-
-# ports run — второй стенд со своими томами; контур и платформа им не становятся.
-if has 'down[^|;&]*([[:space:]]-v([[:space:]]|$)|--volumes)' && { ! has 'ports run' || has 'contour|ports run listate-platform'; }; then
-  deny "docker compose down -v без ports run сносит том общего стенда"
-fi
+# Команда начинается с «cd <папка> &&» — всё идёт из неё, а не из рабочего
+# каталога. Остальные cd, -C и compose-файл (-f, можно слитно) добавляют свои
+# папки: путь к файлу — папка его проекта.
+unseen="сторож не видит, не окажется ли ею папка защищённого стенда — $all. Назови папку явно; данные защищённого стенда стирает только владелец сам."
+from=$cwd
+start=$(sed -nE "s/^cd[[:space:]]+[\"']?([^;&|()[:space:]\"']+)[\"']?[[:space:]]*&&.*/\1/p" <<<"$flat")
+[ -n "$start" ] && from=$(within "$cwd" "$start")
+[ -n "$from" ] || refuse "$what, а рабочий каталог команды неизвестен: $unseen"
+dirs=("$from")
+while read -r dir; do
+  case "$dir" in
+    '') continue ;;
+    *'$'* | *'`'*) refuse "$what, а папка берётся из переменной или вывода другой команды ($dir): $unseen" ;;
+  esac
+  dirs+=("$(within "$from" "$dir")")
+done < <(targets 'cd|pushd|-C|--directory|--project-directory' '([[:space:]]+|=)'; targets '-f|--file' '([[:space:]]+|=)?')
+for dir in "${dirs[@]}"; do
+  [ -n "$dir" ] || continue
+  name=$(stand_of_dir "$dir") && deny "идёт она из папки стенда ($dir) —" "$name" "$aside"
+done
+for name in "${!stand[@]}"; do
+  grep -Eq "/$name([^a-z0-9_.-]|\$)" <<<"$rest" && deny "в ней названа папка стенда" "$name" "$aside"
+done
 exit 0
