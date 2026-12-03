@@ -56,7 +56,7 @@
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
-  loop: [review, master]
+  loop: [review, master, executor]
 
 - name: Как работать — общие правила для любого агента и проекта
   # Стиль работы владельца, не зависит ни от стека, ни от проекта
