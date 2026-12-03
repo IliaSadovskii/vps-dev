@@ -13,8 +13,7 @@
 #     (`com.docker.compose.project.working_dir`) физически исчез — это и
 #     есть «worktree задачи снесли». Контейнер снимается сразу, без
 #     выдержки: раз каталога нет, вернуться к работе с ним нельзя. Тома
-#     проекта — тоже, но только если ни одной его папки не осталось: копия
-#     рабочего места может носить то же имя проекта, что и живая.
+#     контейнера остаются (`rm -f` без `-v`, см. правило 5).
 #  2. Любой другой остановленный контейнер — раз каталог проекта на месте,
 #     удаление откладывается на `DOCKERGC_EXITED_GRACE_HOURS`: время
 #     заметить неожиданное падение и посмотреть логи, прежде чем контейнер
@@ -28,20 +27,17 @@
 #  4. Скачанный образ, вытесненный другой версией того же образа: dozzle
 #     v10 без контейнера, когда работает dozzle v11. Остаётся после каждого
 #     обновления службы со страницы :8072. Плюс висячие слои без имени.
-#  5. Том compose-проекта, чьей папки больше нет (план paseo-process, Р6:
-#     vps-dev не знает проектов, данные и их бэкап — забота проекта), — на
-#     который не смотрит ни один контейнер дольше `DOCKERGC_VOLUME_GRACE_HOURS`
-#     подряд. Это рабочее место задачи, которое убрали без `down -v`. Папку
-#     знают только контейнеры (метка working_dir), у тома её нет, поэтому
-#     скрипт помнит папки проектов (projects-seen.json); папка неизвестна —
-#     том остаётся. Когда том перестал использоваться, Docker тоже не
-#     помнит: первое наблюдение пишется в volumes-seen.json, снос — через
-#     выдержку после него. Так же, по выдержке, уходит безымянный том без
-#     проекта compose, на который не смотрит ни один контейнер, — `docker
-#     run` без `--rm`; к проектам он не относится, это обычный prune Docker.
-#     НЕ трогает: тома проекта, у которого жива хоть одна папка, даже без
-#     контейнеров; тома с меткой `vps-dev.keep`; именованные руками тома без
-#     проекта compose.
+#  5. Безымянный том (имя — 64 шестнадцатеричных знака), на который не
+#     смотрит ни один контейнер дольше `DOCKERGC_VOLUME_GRACE_HOURS` подряд:
+#     `docker run` без `--rm`, анонимные тома снятых контейнеров. Это
+#     обычный prune Docker, к проектам он не относится. Когда том перестал
+#     использоваться, Docker не помнит, поэтому скрипт ведёт свой учёт
+#     (volumes-seen.json): первое наблюдение только записывается, снос —
+#     через выдержку после него. Именованные тома НЕ трогает никогда — ни
+#     у проекта, чьей папки больше нет, ни в жёстком проходе (план
+#     paseo-process, Р6: vps-dev не знает проектов; тома рабочего места
+#     убирает скрипт проекта при закрытии задачи, данные и их бэкап —
+#     забота проекта). Безымянный том с меткой `vps-dev.keep` тоже остаётся.
 #
 # Кэш сборки (`docker builder prune`) убирается по возрасту и по потолку
 # размера: он ничей, воссоздаётся сам на следующей сборке, трогать его
@@ -77,7 +73,6 @@ BUILDCACHE_MAX_AGE_H = float(os.environ.get("DOCKERGC_BUILDCACHE_MAX_AGE_HOURS",
 BUILDCACHE_MAX_SIZE = os.environ.get("DOCKERGC_BUILDCACHE_MAX_SIZE", "5GB")
 LOG_FILE = os.environ.get("DOCKERGC_LOG_FILE", "/var/lib/vps-dev/dockergc/dockergc.log")
 SEEN_FILE = os.path.join(os.path.dirname(LOG_FILE), "volumes-seen.json")
-PROJECTS_FILE = os.path.join(os.path.dirname(LOG_FILE), "projects-seen.json")
 KEEP_LABEL = "vps-dev.keep"
 # --dry-run (или DOCKERGC_DRY_RUN=1): показать, что снесётся, ничего не
 # трогая. Таймер его не передаёт; только руками, когда меняешь пороги.
@@ -185,24 +180,6 @@ def main():
     report = []
     containers = docker_ps_all()
 
-    # Папки проектов: метку working_dir несут только контейнеры, поэтому
-    # прошлые прогоны помнят их в projects-seen.json. Проект, у которого
-    # жива хоть одна папка или есть контейнер без метки папки, свои тома
-    # держит — ни правило 1, ни правило 5 их не снимают.
-    folders = {p: set(dirs) for p, dirs in load_json(PROJECTS_FILE).items()}
-    live_projects = set()
-    for c in containers:
-        labels = labels_of(c)
-        project = labels.get("com.docker.compose.project")
-        workdir = labels.get("com.docker.compose.project.working_dir")
-        if project and workdir:
-            folders.setdefault(project, set()).add(workdir)
-        if project and not workdir:
-            live_projects.add(project)
-    for project, dirs in folders.items():
-        if any(os.path.isdir(d) for d in dirs):
-            live_projects.add(project)
-
     # 1) Осиротевшие проекты: рабочего каталога compose-проекта уже нет.
     orphan_ids = set()
     orphan_projects = {}
@@ -218,16 +195,9 @@ def main():
     for cid in orphan_ids:
         mutate("rm", "-f", cid)
     for project, info in orphan_projects.items():
-        vols = []
-        may_remove = project not in live_projects
-        if may_remove:
-            vols = run("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}").stdout.split()
-            for v in vols:
-                mutate("volume", "rm", v)
-        kept = "" if may_remove else " (тома оставлены: другая папка проекта жива)"
         report.append(
             f"проект «{project}»: папки {info['workdir']} больше нет — "
-            f"контейнеров {info['n']}, томов {len(vols)}{kept}"
+            f"контейнеров {info['n']}, тома оставлены"
         )
 
     # 2) Остальные остановленные контейнеры — по выдержке.
@@ -250,7 +220,6 @@ def main():
     remaining = [c for c in containers if c["Id"] not in orphan_ids and c["Id"] not in grace_removed]
     used_images = {c["Image"] for c in remaining}
     used_volumes = {m.get("Name") for c in remaining for m in c.get("Mounts", []) if m.get("Type") == "volume"}
-    projects_with_containers = {labels_of(c).get("com.docker.compose.project") for c in remaining} - {None}
 
     # 3–4) Образы.
     images = docker_images_all()
@@ -293,7 +262,7 @@ def main():
         if total:
             report.append(f"висячие слои без имени: освобождено {total}")
 
-    # 5) Тома проектов без папки — по своей выдержке, с учётом в volumes-seen.json.
+    # 5) Безымянные тома без контейнеров — по своей выдержке, с учётом в volumes-seen.json.
     seen = load_json(SEEN_FILE)
     now = datetime.now(timezone.utc).timestamp()
     still_seen = {}
@@ -301,14 +270,10 @@ def main():
     for vol in inspect("volume", run("volume", "ls", "-q").stdout.split()):
         name = vol["Name"]
         labels = vol.get("Labels") or {}
-        project = labels.get("com.docker.compose.project")
+        if not ANON_VOLUME.match(name):
+            continue  # именованный — никогда (Р6)
         if name in used_volumes or KEEP_LABEL in labels:
             continue
-        if not project:
-            if not ANON_VOLUME.match(name):
-                continue  # именованный руками — намеренно
-        elif project in projects_with_containers or project in live_projects or project not in folders:
-            continue  # папка жива или неизвестна
         first = seen.get(name, now)
         still_seen[name] = first
         size = volume_size(vol)
@@ -320,19 +285,15 @@ def main():
         else:
             vol_waiting.append((name, size, VOLUME_GRACE_H - idle_h))
     save_json(SEEN_FILE, still_seen)
-    # Забыть проекты, от которых не осталось ни папки, ни томов.
-    left = {(v.get("Labels") or {}).get("com.docker.compose.project")
-            for v in inspect("volume", run("volume", "ls", "-q").stdout.split())}
-    save_json(PROJECTS_FILE, {p: sorted(d) for p, d in folders.items() if p in live_projects or p in left})
     if vol_removed:
         total = sum(s for _, s in vol_removed)
         report.append(
-            f"тома проектов без папки и безымянные дольше {VOLUME_GRACE_H:.0f} ч ({human(total)}): "
+            f"безымянные тома без контейнеров дольше {VOLUME_GRACE_H:.0f} ч ({human(total)}): "
             + ", ".join(f"{short(n)} {human(s)}" for n, s in vol_removed)
         )
     if vol_waiting:
         report.append(
-            "тома проектов без папки и безымянные, снос после выдержки: "
+            "безымянные тома без контейнеров, снос после выдержки: "
             + ", ".join(f"{short(n)} {human(s)} (через {max(h, 0):.0f} ч)" for n, s, h in vol_waiting)
         )
 
