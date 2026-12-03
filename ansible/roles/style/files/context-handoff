@@ -1,17 +1,25 @@
 #!/usr/bin/python3 -IS
-"""Хук PostToolBatch Claude Code: субагенту с большим контекстом — напоминание о передаче.
+"""Хук PostToolBatch Claude Code: исполнителю с большим контекстом — напоминание о передаче.
 
     context-handoff ПОРОГ ШАГ   (токены; вход хука — JSON на stdin)
 
 Агент не видит размер своего контекста, а каждый его ход перечитывает контекст
-целиком. Хук берёт размер из журнала субагента — usage последней записи
+целиком. Хук берёт размер из журнала агента — usage последней записи
 assistant (input + cache_read + cache_creation) — и с ПОРОГА возвращает
-additionalContext: выполнить правило передачи из общего промпта. Повторяет не
+additionalContext: дойти до устойчивой точки, закоммитить и вернуть мастеру
+сводку передачи с первой строкой «нужен преемник». Повторяет не
 на каждом ходе, а после роста ещё на ШАГ; контекст уменьшился (автосжатие) —
 отсчёт заново. Любая ошибка, нет или кривые аргументы — тихий выход 0: хук не
 должен ломать работу агента.
 
-Молчит в основной сессии (во входе нет agent_id) и у агентов SILENT_TYPES.
+Кому напоминает (план paseo-process, Р5а):
+- субагенту Claude Code (во входе есть agent_id), кроме SILENT_TYPES;
+- основной сессии исполнителя, запущенного агентом Paseo: профиль
+  «исполнитель» ставит ему через своего провайдера в config.json Paseo
+  переменную ROLE_ENV=executor. Журнал — сам transcript_path, отметка — по
+  session_id. Мастер и ревьюер этой переменной не получают — хук молчит.
+Примеры решений — scripts/test-context-handoff.sh.
+
 PostToolBatch, а не PostToolUse: срабатывает раз на ход, а не на каждый из
 параллельных вызовов. Проверено вживую на Claude Code 2.1.311: в субагенте во
 входе есть agent_id и agent_type (Explore, Plan, fork, general-purpose…),
@@ -19,7 +27,8 @@ additionalContext доходит до субагента. transcript_path там
 сессии; журнал субагента лежит рядом: <сессия>/subagents/agent-<agent_id>.jsonl.
 Журнал пишется с запаздыванием, и хук может увидеть размер прошлого хода — на
 пороге в сотни тысяч это не важно. Читается только хвост журнала, не больше
-TAIL_LIMIT. Когда уже напоминали — в ~/.cache/context-handoff/<agent_id>.
+TAIL_LIMIT. Когда уже напоминали — в ~/.cache/context-handoff/<agent_id> или
+session-<session_id>.
 Только stdlib, запуск с -I -S: хук зовётся на каждом ходе каждой сессии.
 """
 import json
@@ -36,16 +45,30 @@ TAIL_LIMIT = 16 * 1024 * 1024
 # первого хода.
 SILENT_TYPES = {"Explore", "Plan", "fork"}
 
-# Что делать — только в правиле общего промпта (prompt-work.md.j2 роли style).
+# Переменная окружения с ролью агента Paseo; её ставит роль style.
+ROLE_ENV = "VPS_DEV_AGENT_ROLE"
+
 REMINDER = (
-    "context-handoff: контекст этого субагента — {size}k токенов (порог {limit}k){again}. "
-    "Выполни правило передачи по порогу контекста из общего промпта (~/.claude/CLAUDE.md)."
+    "context-handoff: твой контекст — {size}k токенов (порог {limit}k){again}. "
+    "Дойди до устойчивой точки, закоммить и верни мастеру сводку передачи в несколько "
+    "строк (ветка, последний коммит, что сделано, что осталось, вопросы) с первой "
+    "строкой «нужен преемник». Осталось несколько ходов — закончи как обычно."
 )
 
 
 def journal_path(hook):
-    session_dir = os.path.splitext(hook["transcript_path"])[0]
-    return os.path.join(session_dir, "subagents", f"agent-{hook['agent_id']}.jsonl")
+    """Журнал агента и ключ отметки: у субагента — свой файл рядом с журналом
+    сессии, у основной сессии исполнителя — сам журнал сессии."""
+    agent_id = hook.get("agent_id")
+    if agent_id is not None:
+        session_dir = os.path.splitext(hook["transcript_path"])[0]
+        return os.path.join(session_dir, "subagents", f"agent-{agent_id}.jsonl"), agent_id
+    return hook["transcript_path"], "session-" + hook["session_id"]
+
+
+def safe_id(value):
+    return isinstance(value, str) and value and all(
+        ch.isascii() and (ch.isalnum() or ch in "_-") for ch in value)
 
 
 def usage_size(line):
@@ -138,24 +161,27 @@ def main():
     # Вход читаем целиком первым делом, даже если дальше молчим: иначе
     # пишущая сторона может получить EPIPE.
     raw = sys.stdin.buffer.read()
-    # Дешёвый отсев основной сессии — без разбора JSON с результатами вызовов.
-    if b'"agent_id"' not in raw or len(sys.argv) != 3:
+    # Дешёвый отсев основной сессии мастера и ревьюера — без разбора JSON
+    # с результатами вызовов.
+    executor = os.environ.get(ROLE_ENV) == "executor"
+    if (b'"agent_id"' not in raw and not executor) or len(sys.argv) != 3:
         return
     try:
         limit, step = positive(sys.argv[1]), positive(sys.argv[2])
     except ValueError:
         return
     hook = json.loads(raw)
-    agent_id = hook.get("agent_id")
-    if not isinstance(agent_id, str) or not agent_id or hook.get("agent_type") in SILENT_TYPES:
-        return
-    if not all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in agent_id):
+    if "agent_id" in hook:
+        if not safe_id(hook["agent_id"]) or hook.get("agent_type") in SILENT_TYPES:
+            return
+    elif not (executor and safe_id(hook.get("session_id"))):
         return
 
-    size = context_size(journal_path(hook))
+    journal, key = journal_path(hook)
+    size = context_size(journal)
     if size < limit:
         return
-    state = os.path.join(STATE_DIR, agent_id)
+    state = os.path.join(STATE_DIR, key)
     before = last_reminded(state)
     if before is not None and size < before - step:
         before = None  # контекст сжался — отсчёт заново
