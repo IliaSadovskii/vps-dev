@@ -5,8 +5,9 @@
 //     paseo-agent-usage АДРЕС    (host:port демона, поле listen из `paseo status --json`)
 //
 // Печатает JSON-массив неархивных агентов, и фоновых тоже: id, provider,
-// status, labels, archivedAt, lastUsage (в нём contextWindowUsedTokens и
-// contextWindowMaxTokens, если провайдер их сообщил). Только читает.
+// status, labels, archivedAt, activeTurnId (идущий ход или null), lastUsage
+// (в нём contextWindowUsedTokens и contextWindowMaxTokens, если провайдер их
+// сообщил). Только читает.
 //
 // Почему не CLI: `paseo inspect --json` и `paseo ls --json` из lastUsage
 // отдают только токены хода, без занятого контекста (Paseo 0.18.2). Он есть
@@ -66,6 +67,7 @@ async function main() {
           status: a.status,
           labels: a.labels || {},
           archivedAt: a.archivedAt || null,
+          activeTurnId: (a.activeTurn && a.activeTurn.turnId) || null,
           lastUsage: a.lastUsage || null,
         });
       }

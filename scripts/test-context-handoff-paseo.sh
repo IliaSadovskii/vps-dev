@@ -130,9 +130,10 @@ check() {  # check <описание> <команда…>
 } > "$tmp/all.jsonl"
 agents < "$tmp/all.jsonl"
 run 0 "c1 n1 t1 w1 x1"
-check "у окна 200 тыс. порог 160 тыс." jq -e 'select(.[0] == "w1") | .[5] | test("порог 160k")' "$tmp/sent"
+check "у окна 200 тыс. порог 160 тыс." \
+    jq -e 'select(.[0] == "w1") | .[5] | test("порог 160k")' "$tmp/sent" >/dev/null
 check "без дела — без отметки" test ! -e "$state/paseo-i1"
-grep -q "c1 (claude, 600k) — напомнил" "$tmp/out" \
+grep -q "c1 (claude, 600k, порог 500k) — напомнил" "$tmp/out" \
     || { echo "  ✖ нет строки о напоминании в выводе: $(cat "$tmp/out")"; bad=1; }
 
 # Тот же ход, ленты ещё нет — ждёт, не дублирует
@@ -150,7 +151,7 @@ run 0 "i1"
 # c1 прочитал (после напоминания агент ответил), x1 — steer потерялся: ход
 # сменился, а после напоминания агент ничего не сказал
 lenta c1 tool_call reminder reasoning tool_call assistant_message
-lenta x1 tool_call reminder tool_call
+lenta x1 reasoning assistant_message user reminder tool_call
 {
     agent c1 claude running executor 650000 - t2
     agent x1 codex running executor 720000 - t2
@@ -193,15 +194,20 @@ run 0 "n1"
 
 # Агента больше нет в списке (архив, удалён) — его отметка уходит; у
 # оставшихся — живёт сколько угодно, уборка по возрасту её не трогает
-check "есть отметка c1" test -e "$state/paseo-c1"
-touch -d '5 days ago' "$state/paseo-x1"
 {
-    agent x1 codex running executor 740000 - t6
+    agent k1 claude running executor 600000
+    agent k2 codex running executor 600000
+} | agents
+run 0 "k1 k2"
+check "есть отметка k1" test -e "$state/paseo-k1"
+touch -d '5 days ago' "$state/paseo-k2"
+{
+    agent k2 codex running executor 600000
     agent g1 claude running executor 600000
 } | agents
 run 0 "g1"
-check "отметка ушедшего c1 убрана" test ! -e "$state/paseo-c1"
-check "старая отметка x1 жива" test -e "$state/paseo-x1"
+check "отметка ушедшего k1 убрана" test ! -e "$state/paseo-k1"
+check "старая отметка k2 жива" test -e "$state/paseo-k2"
 run 0 -
 
 # ═══ Сбои ══════════════════════════════════════════════════════════════════

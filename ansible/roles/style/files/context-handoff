@@ -18,8 +18,9 @@
 
 Хук. Размер — из журнала субагента: usage последней записи assistant (input +
 cache_read + cache_creation). Повторяет не на каждом ходе, а после роста ещё
-на ШАГ; контекст уменьшился (автосжатие) — отсчёт заново. Любая ошибка, нет
-или кривые аргументы — тихий выход 0: хук не должен ломать работу агента.
+на ШАГ; контекст уменьшился (автосжатие) — отсчёт заново. Размера окна модели
+в журнале нет — порог хука от окна не зависит. Любая ошибка, нет или кривые
+аргументы — тихий выход 0: хук не должен ломать работу агента.
 PostToolBatch, а не PostToolUse: срабатывает раз на ход, а не на каждый из
 параллельных вызовов. Проверено вживую на Claude Code 2.1.311: в субагенте во
 входе есть agent_id и agent_type (Explore, Plan, fork, general-purpose…),
@@ -32,10 +33,16 @@ TAIL_LIMIT. Когда уже напоминали — в ~/.cache/context-hando
 
 Наблюдатель. Занятый контекст (contextWindowUsedTokens) Paseo знает у любого
 провайдера, но его CLI этого не показывает — список печатает paseo-agent-usage
-(SDK Paseo). Исполнителю в работе или без дела с контекстом от ПОРОГА пишет
-через `paseo send` один раз: отметка paseo-<id> — рядом с отметками хука.
-Как слать — PASEO_BEHAVIOR. Ошибка — в stderr и код 1: её видно в журнале
-службы, а таймер повторит через минуту.
+(SDK Paseo). Порог агента — меньшее из ПОРОГА и PASEO_WINDOW_SHARE окна его
+модели, если окно известно: у модели с окном меньше ПОРОГА напоминание иначе
+не пришло бы никогда. Исполнителю в идущем ходе пишет через `paseo send
+--behavior steer` (почему так — PASEO_IDLE). Доставку проверяет по ленте
+агента (paseo_delivered) и повторяет потерянное, всего не больше
+PASEO_ATTEMPTS раз. Отметка paseo-<id> — рядом с отметками хука, но по
+возрасту не стареет: уходит, когда агента нет в списке (архив, удалён).
+Ошибка — в stderr и код 1: её видно в журнале службы, таймер повторит через
+минуту. Весь прогон укладывается в PASEO_BUDGET — меньше TimeoutStartSec
+службы, иначе systemd мог бы оборвать его между отметкой и отправкой.
 """
 import json
 import os
@@ -56,12 +63,28 @@ SILENT_TYPES = {"Explore", "Plan", "fork", "reviewer", "researcher"}
 # провайдер, и её видно в снимке агента.
 PASEO_LABEL = ("vps-dev.role", "executor")
 
-# Как слать напоминание агенту Paseo по его статусу. Ход исполнителя обычно
-# длится всю работу: queue ждал бы его конца, и напоминание пришло бы, когда
-# работа уже сдана. steer вливается в идущий ход и читается на следующем шаге
-# (провайдер без steer прерывает ход и начинает новый с этим сообщением).
-# Без дела — queue: идущего хода нет, сообщение начинает новый.
-PASEO_BEHAVIOR = {"running": "steer", "idle": "queue"}
+# Пишем только агенту в идущем ходе — steer: ход исполнителя обычно длится
+# всю работу, и queue довёз бы напоминание, когда работа уже сдана.
+# Без дела исполнитель свою работу уже сдал — будить его незачем: напомним,
+# когда мастер даст ему новый ход (отметки без дела не ставим).
+PASEO_IDLE = "idle"
+
+# Порог агента — не больше этой доли окна его модели (окно известно).
+PASEO_WINDOW_SHARE = 0.8
+
+# Steer, который агент не успел прочитать, теряется, если ход кончился
+# раньше. Столько раз всего пробуем, потом — «сдался» строкой в журнал.
+PASEO_ATTEMPTS = 3
+
+# Бюджет прогона, секунды, и потолок одного вызова. Служба даёт прогону
+# TimeoutStartSec=3min (templates/context-handoff-paseo.service.j2): бюджет с
+# запасом на последний вызов меньше. Новый вызов не начинаем, если на него
+# не осталось PASEO_CALL_TIMEOUT.
+PASEO_BUDGET = 120
+PASEO_CALL_TIMEOUT = 30
+
+# Как узнать своё напоминание в ленте агента — начало REMINDER.
+REMINDER_MARK = "context-handoff: твой контекст"
 
 REMINDER = (
     "context-handoff: твой контекст — {size}k токенов (порог {limit}k){again}. "
@@ -148,14 +171,16 @@ def remember(state, size):
     now = time.time()
     for entry in os.scandir(STATE_DIR):
         try:
-            if entry.is_file(follow_symlinks=False) and now - entry.stat(follow_symlinks=False).st_mtime > STATE_TTL:
+            # Отметки наблюдателя по возрасту не стареют — их убирает он сам.
+            if (not entry.name.startswith("paseo-") and entry.is_file(follow_symlinks=False)
+                    and now - entry.stat(follow_symlinks=False).st_mtime > STATE_TTL):
                 os.unlink(entry.path)
         except OSError:
             pass
     fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(str(size))
+            fh.write(size if isinstance(size, str) else str(size))
         os.replace(tmp, state)
     except BaseException:
         os.unlink(tmp)
@@ -206,29 +231,145 @@ def main():
 
 # ═══ Наблюдатель агентов Paseo ═════════════════════════════════════════════
 
-def paseo_run(*argv):
+class Budget:
+    """Сколько секунд прогона осталось из PASEO_BUDGET."""
+
+    def __init__(self):
+        import time
+
+        self.clock = time.monotonic
+        self.end = self.clock() + PASEO_BUDGET
+
+    def call_timeout(self):
+        if self.end - self.clock() < PASEO_CALL_TIMEOUT:
+            raise TimeoutError("бюджет прогона кончился, остальное — в следующий")
+        return PASEO_CALL_TIMEOUT
+
+
+def paseo_run(budget, *argv):
     import subprocess
 
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+    done = subprocess.run(argv, capture_output=True, text=True,
+                          timeout=budget.call_timeout(), check=False)
     if done.returncode != 0:
         raise RuntimeError(f"{argv[0]} {argv[1]}: {(done.stderr or done.stdout).strip()[:300]}")
     return done.stdout
 
 
-def paseo_used(agent):
-    """Занятый контекст, если это живой исполнитель Paseo с известным размером, иначе None."""
+def paseo_number(value):
+    return None if isinstance(value, bool) or not isinstance(value, (int, float)) else int(value)
+
+
+def paseo_executor(agent):
+    """(занято, порог по окну или None), если это живой исполнитель Paseo с
+    известным размером, иначе None."""
     if not isinstance(agent, dict) or not safe_id(agent.get("id")):
         return None
     labels = agent.get("labels")
     if not isinstance(labels, dict) or labels.get(PASEO_LABEL[0]) != PASEO_LABEL[1]:
         return None
-    if agent.get("archivedAt") or agent.get("status") not in PASEO_BEHAVIOR:
+    if agent.get("archivedAt") or agent.get("status") not in ("running", PASEO_IDLE):
         return None
     usage = agent.get("lastUsage")
-    used = usage.get("contextWindowUsedTokens") if isinstance(usage, dict) else None
-    if isinstance(used, bool) or not isinstance(used, (int, float)):
+    if not isinstance(usage, dict):
+        return None
+    used = paseo_number(usage.get("contextWindowUsedTokens"))
+    if used is None:
         return None  # провайдер размер не сообщил — пропуск
-    return int(used)
+    window = paseo_number(usage.get("contextWindowMaxTokens"))
+    return used, int(window * PASEO_WINDOW_SHARE) if window and window > 0 else None
+
+
+def paseo_delivered(budget, agent_id, since):
+    """Агент прочитал напоминание: оно есть в его ленте после отправки, и после
+    него модель что-то сказала или подумала. Paseo кладёт steer в ленту, как
+    только провайдер его принял, — до того, как агент его прочитал; поэтому
+    одного сообщения в ленте мало, нужен ответ модели после него."""
+    items = json.loads(paseo_run(budget, "paseo", "logs", agent_id, "--json", "--since", since))["items"]
+    seen = False
+    for item in items:
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind == "user_message" and REMINDER_MARK in str(item.get("text") or ""):
+            seen = True
+        elif seen and kind in ("assistant_message", "reasoning"):
+            return True
+    return False
+
+
+def paseo_state(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except OSError:
+        return None
+    except ValueError:
+        state = None
+    # Не наша запись — агента не трогаем.
+    return state if isinstance(state, dict) else {"status": "unknown"}
+
+
+def paseo_send(budget, agent, used, limit, state_path, attempts):
+    import time
+
+    # Лента — с запасом в несколько секунд до отправки: часы демона и наши
+    # могут разойтись.
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
+    # Отметка до отправки: отправка прошла, а отметка не записалась бы —
+    # писали бы каждую минуту. Отправка не прошла — прежнюю отметку
+    # возвращаем (или снимаем), и следующий прогон попробует снова.
+    before = paseo_state(state_path)
+    remember(state_path, json.dumps({"status": "sent", "attempts": attempts, "since": since,
+                                     "turn": agent.get("activeTurnId"), "idle_seen": False}))
+    try:
+        paseo_run(budget, "paseo", "send", agent["id"], "--behavior", "steer", "--no-wait",
+                  "--prompt", REMINDER.format(size=used // 1000, limit=limit // 1000, again=""))
+    except Exception:
+        if before is None:
+            os.unlink(state_path)
+        else:
+            remember(state_path, json.dumps(before))
+        raise
+    again = f", попытка {attempts}" if attempts > 1 else ""
+    print(f"context-handoff paseo: {agent['id']} ({agent.get('provider')}, "
+          f"{used // 1000}k, порог {limit // 1000}k) — напомнил{again}")
+
+
+def paseo_follow(budget, agent, state, state_path):
+    """Отправлено, но не подтверждено: дошло, ждать или повторить. Номер
+    следующей попытки — или None, если слать не надо."""
+    name = f"{agent['id']} ({agent.get('provider')})"
+    if paseo_delivered(budget, agent["id"], state.get("since") or "1970-01-01T00:00:00Z"):
+        remember(state_path, json.dumps({**state, "status": "delivered"}))
+        print(f"context-handoff paseo: {name} — напоминание дошло")
+        return None
+    if agent.get("status") != "running":
+        if not state.get("idle_seen"):
+            remember(state_path, json.dumps({**state, "idle_seen": True}))
+        return None  # без дела — ждём нового хода
+    if agent.get("activeTurnId") == state.get("turn") and not state.get("idle_seen"):
+        return None  # тот же ход: steer ещё могут прочитать на следующем шаге
+    # Ход сменился, а ответа на напоминание нет — steer потерялся.
+    attempts = paseo_number(state.get("attempts")) or 1
+    if attempts >= PASEO_ATTEMPTS:
+        remember(state_path, json.dumps({**state, "status": "gave-up"}))
+        print(f"context-handoff paseo: {name} — напоминание не дошло за {attempts} попытки, сдался")
+        return None
+    return attempts + 1
+
+
+def paseo_forget_gone(agents):
+    """Отметки агентов, которых больше нет в списке (архив, удалён)."""
+    listed = {agent.get("id") for agent in agents if isinstance(agent, dict)}
+    try:
+        entries = list(os.scandir(STATE_DIR))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name.startswith("paseo-") and entry.name[len("paseo-"):] not in listed:
+            try:
+                os.unlink(entry.path)
+            except OSError:
+                pass
 
 
 def paseo_main(args):
@@ -237,37 +378,43 @@ def paseo_main(args):
     except ValueError:
         print("использование: context-handoff paseo ПОРОГ", file=sys.stderr)
         return 2
+    budget = Budget()
     try:
-        listen = json.loads(paseo_run("paseo", "status", "--json"))["listen"]
-        agents = json.loads(paseo_run("paseo-agent-usage", listen))
+        listen = json.loads(paseo_run(budget, "paseo", "status", "--json"))["listen"]
+        agents = json.loads(paseo_run(budget, "paseo-agent-usage", listen))
         if not isinstance(agents, list):
             raise ValueError("ждал JSON-массив агентов")
     except Exception as err:  # noqa: BLE001 — демона нет или ответ не тот
         print(f"context-handoff paseo: не прочитал агентов: {err}", file=sys.stderr)
         return 1
+    paseo_forget_gone(agents)
     failed = 0
     for agent in agents:
-        used = paseo_used(agent)
-        if used is None or used < limit:
+        found = paseo_executor(agent)
+        if found is None:
             continue
-        state = os.path.join(STATE_DIR, "paseo-" + agent["id"])
-        if os.path.exists(state):
-            continue
-        behavior = PASEO_BEHAVIOR[agent["status"]]
-        # Отметка до отправки: отправка прошла, а отметка не записалась бы —
-        # писали бы каждую минуту. Отправка не прошла — отметку снимаем, и
-        # следующий прогон попробует снова.
-        remember(state, used)
+        used, window_limit = found
+        agent_limit = min(limit, window_limit) if window_limit else limit
+        state_path = os.path.join(STATE_DIR, "paseo-" + agent["id"])
+        state = paseo_state(state_path)
         try:
-            paseo_run("paseo", "send", agent["id"], "--behavior", behavior, "--no-wait",
-                      "--prompt", REMINDER.format(size=used // 1000, limit=limit // 1000, again=""))
+            if state is None:
+                if used < agent_limit or agent.get("status") != "running":
+                    continue
+                attempts = 1
+            elif state.get("status") == "sent":
+                attempts = paseo_follow(budget, agent, state, state_path)
+                if attempts is None:
+                    continue
+            else:
+                continue  # дошло или сдался
+            paseo_send(budget, agent, used, agent_limit, state_path, attempts)
+        except TimeoutError as err:
+            print(f"context-handoff paseo: {err}", file=sys.stderr)
+            return 1
         except Exception as err:  # noqa: BLE001
-            os.unlink(state)
-            print(f"context-handoff paseo: {agent['id']}: не отправил: {err}", file=sys.stderr)
+            print(f"context-handoff paseo: {agent['id']}: {err}", file=sys.stderr)
             failed = 1
-            continue
-        print(f"context-handoff paseo: {agent['id']} ({agent.get('provider')}, "
-              f"{used // 1000}k) — напомнил, {behavior}")
     return failed
 
 
