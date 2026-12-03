@@ -15,6 +15,10 @@
 #     где имя проекта даёт имя папки, `name:` compose-файла или
 #     COMPOSE_PROJECT_NAME в .env; копия его репозитория — тоже, пока её
 #     compose-файл называет проект так же;
+#   - команда идёт к базе на адрес этой машины (localhost, 127.x, ::1,
+#     host.docker.internal или без адреса) и на порт, который стенд
+#     публикует на хосте, — по реестру ports (/var/lib/vps-dev/ports/
+#     <проект>.env), читается в момент проверки; не читается — отказ;
 #   - цели в тексте нет: тома или стенд берутся из вывода другой команды
 #     (xargs, $(…)), проект, контейнер или том назван переменной, либо это
 #     docker volume prune -a — он уносит именованные тома всех погашенных
@@ -35,8 +39,8 @@
 # находит; сами проекты тоже держат свои запреты. Сломать стенд до сброса
 # кэша такая команда может — это правило проекта, не дело сторожа данных.
 #
-# Защита от ошибки агента, а не от умысла: порт базы стенда на хосте, SQL из
-# файла и bash -c сторож не разбирает. Примеры решений —
+# Защита от ошибки агента, а не от умысла: SQL из файла и bash -c сторож не
+# разбирает. Примеры решений —
 # scripts/test-guard.sh.
 
 refuse() {
@@ -96,10 +100,11 @@ fi
 # --- Другая машина -----------------------------------------------------------
 
 # До списка стендов: он про эту машину. Своя — localhost, *.localhost,
-# 127.x, ::1, сокет. У клиента базы своя и машина с именем без точки: так
-# в сети compose зовут службу базы стенда (postgres, crm-postgres, db), а
-# с точкой или чужим IP — другая машина (решение владельца 2026-12-03).
-# У docker имя без точки — другая машина: демон из tailnet или ~/.ssh/config.
+# 127.x, ::1, host.docker.internal, сокет. У клиента базы своя и машина с
+# именем без точки: так в сети compose зовут службу базы стенда (postgres,
+# crm-postgres, db), а тестовые базы стендов этой машины агент стирает сам;
+# с точкой или чужим IP — другая машина. У docker имя без точки — другая
+# машина: демон из tailnet или ~/.ssh/config.
 elsewhere() {
   refuse "$what, а команда идёт на другую машину ($1). Решение владельца — про стенды и тестовые базы этой машины; на другой такие команды запускает владелец сам — попроси его. Базу своего стенда стирай по имени её службы без точки или из её контейнера: docker compose exec <служба базы> dropdb …"
 }
@@ -114,11 +119,21 @@ done < <(grep -oE -e "--context[[:space:]=]+$value" <<<"$low" | sed -E "s/^--con
 # Адреса — строками «вид адрес»: db — PGHOST, -h и --host клиента базы,
 # postgres://; docker — DOCKER_HOST, docker -H и --host (заглавная — по
 # исходной команде). От адреса остаётся имя машины.
-local_host='localhost|[a-z0-9_-]+\.localhost|127(\.[0-9]+){1,3}|\[?::1\]?|/.*|unix://.*'
+# Заодно — куда идёт клиент базы: на эту машину (или адреса нет) или к
+# службе compose-сети; это нужно проверке порта стенда ниже.
+local_host='localhost|[a-z0-9_-]+\.localhost|127(\.[0-9]+){1,3}|\[?::1\]?|host\.docker\.internal|/.*|unix://.*'
+db_local=''
+db_service=''
 while read -r kind address; do
   host=$(sed -E 's#^(tcp|https?|postgres(ql)?)://##; /^unix:/!{ s#[/?].*$##; s#^.*@##; s#^(\[[^]]*\]|[^:]*):[0-9]+$#\1# }' <<<"$address")
-  [ -z "$host" ] || [[ "$host" =~ ^($local_host)$ ]] && continue
-  [ "$kind" = db ] && [[ "$host" =~ ^[a-z0-9_-]+$ ]] && continue
+  if [ -z "$host" ] || [[ "$host" =~ ^($local_host)$ ]]; then
+    [ "$kind" = db ] && db_local=1
+    continue
+  fi
+  if [ "$kind" = db ] && [[ "$host" =~ ^[a-z0-9_-]+$ ]]; then
+    db_service=1
+    continue
+  fi
   elsewhere "адрес $host"
 done < <(
   grep -oE -e "pghost=$value" <<<"$low" | sed -E "s/^pghost=[\"']?/db /"
@@ -126,6 +141,13 @@ done < <(
   grep -oE "postgres(ql)?://[^[:space:]\"']*" <<<"$low" | sed 's/^/db /'
   grep -oE -e "docker_host=$value" <<<"$low" | sed -E "s/^docker_host=[\"']?/docker /"
   grep -oE "(^|[;&|({[:space:]])docker([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+(-H|--host)[[:space:]=]*$value" <<<"$flat" | sed -E "s/.*(-H|--host)[[:space:]=]*[\"']?/docker /" | tr '[:upper:]' '[:lower:]'
+)
+
+# Порты клиента базы: -p и --port, PGPORT, порт в postgres:// (после @).
+db_ports=$(
+  grep -oE "(psql|pg_[a-z]+|dropdb)[^|;&]*[[:space:]](-p|--port)[[:space:]=]*[0-9]+" <<<"$low" | grep -oE '[0-9]+$'
+  grep -oE "pgport=[\"']?[0-9]+" <<<"$low" | grep -oE '[0-9]+$'
+  grep -oE "postgres(ql)?://[^/?[:space:]\"']*" <<<"$low" | sed -E 's#^[a-z]+://##; s#^.*@##' | grep -oE ':[0-9]+$' | tr -d :
 )
 
 # --- Защищённые стенды -------------------------------------------------------
@@ -156,6 +178,27 @@ deny() {
 # Под удар попадает любой стенд списка — в отказе названы все.
 all=$(printf '%s\n' "${stand[@]}" | sort -u | sed 's/.*/«&»/' | paste -sd';' | sed 's/;/, /g')
 explicit="Назови стенд или тома явно: docker compose -p <стенд> down -v, docker volume rm <том> …; данные защищённого стенда стирает только владелец сам."
+
+# --- Порт стенда на хосте ---------------------------------------------------
+
+# Клиент базы идёт на эту машину (или адреса нет вовсе) на порт, который
+# публикует защищённый стенд, — это его база, откуда бы ни шла команда
+# (docker run --network host, host.docker.internal). Порты — из реестра
+# ports в момент проверки: стенд мог их сменить.
+if [ -n "$db_ports" ] && { [ -n "$db_local" ] || [ -z "$db_service" ]; }; then
+  registry=${GUARD_DESTRUCTIVE_DB_PORTS:-/var/lib/vps-dev/ports}
+  unread="сторож не видит, не порт ли это защищённого стенда — $all. Скажи владельцу; базу своего стенда стирай из её контейнера: docker compose exec <служба базы> dropdb …"
+  [ -d "$registry" ] && [ -r "$registry" ] && [ -x "$registry" ] \
+    || refuse "$what, а реестр портов ($registry) не читается: $unread"
+  for name in "${!stand[@]}"; do
+    file="$registry/$name.env"
+    [ -e "$file" ] || continue
+    [ -f "$file" ] && [ -r "$file" ] || refuse "$what, а реестр портов стенда ($file) не читается: $unread"
+    while read -r port; do
+      grep -qx -- "$port" <<<"$db_ports" && deny "идёт она на порт $port этой машины — его публикует" "$name"
+    done < <(sed -nE 's/^[[:space:]]*[A-Za-z0-9_]+=([0-9]+).*$/\1/p' "$file")
+  done
+fi
 
 [ -n "$prune" ] && refuse "$what — уйдут и тома защищённого стенда, когда он погашен: $all. $explicit"
 if [ -n "$volumes" ] && has '(xargs|\$\(|`)'; then
