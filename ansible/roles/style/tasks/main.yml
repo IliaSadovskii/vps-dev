@@ -86,7 +86,7 @@
     # :8071, и текст человека не должен слипаться с нашим блоком.
     # Переносом строки в маркере это не решается: blockinfile тогда не
     # находит свой же блок и дописывает второй (проверено).
-    marker: "<!-- ─────── vps-dev: машина, пишет выкатка ─────── {mark} -->"
+    marker: "{{ style_machine_marker }}"
     block: "{{ lookup('template', 'prompt-machine.md.j2') }}"
     owner: "{{ style_user }}"
     group: "{{ style_user }}"

@@ -81,6 +81,52 @@ rm -rf "$shebang_dir"
 [ "$shebang_bad" -eq 0 ] || exit 1
 echo "  ✔ стартуют, файлов: ${shebang_count}"
 
+# Потолки длины общих правил (план paseo-process, Р7): их читает каждый
+# агент в каждом разговоре, и разрастание раньше замечали только глазами.
+# Отрисовывает сам Ansible тем же lookup('template'), что и выкатка, с
+# переменными роли style. Общий CLAUDE.md — оба блока, которые пишет
+# выкатка, с их маркерами, как их склеивает blockinfile; свой текст
+# владельца со страницы :8071 не в счёт. Символы, а не байты: кириллица
+# в UTF-8 — два байта на букву.
+echo ""
+echo "→ Проверяю длину общих правил"
+ansible_run sh -c 'cat > /tmp/len.yml && ANSIBLE_REMOTE_TMP=/tmp/.ansible-remote ansible-playbook -i localhost, -c local /tmp/len.yml > /tmp/len.log 2>&1 || { cat /tmp/len.log; exit 1; }; python3 -c "
+import json, sys
+limits = {\"общий CLAUDE.md\": 3000, \"правила мастера\": 3000, \"ревьюер\": 1500}
+got = json.load(open(\"/tmp/len.json\"))
+bad = 0
+for name, limit in limits.items():
+    mark = \"✔\" if got[name] <= limit else \"✖\"
+    bad |= mark == \"✖\"
+    print(f\"  {mark} {name}: {got[name]} символов из {limit}\")
+sys.exit(bad)
+"' <<'EOF'
+- hosts: localhost
+  gather_facts: false
+  vars_files: [/work/roles/style/defaults/main.yml]
+  vars:
+    base_deploy_user: dev
+    tpl: /work/roles/style/templates
+    work_marker: "{{ style_work_marker }}"
+    machine_marker: "{{ style_machine_marker }}"
+  tasks:
+    - name: Длины
+      ansible.builtin.copy:
+        dest: /tmp/len.json
+        mode: '0600'
+        content: >-
+          {{ {
+            'общий CLAUDE.md': (
+              [work_marker | replace('{mark}', 'BEGIN')]
+              + lookup('template', tpl ~ '/prompt-work.md.j2').splitlines()
+              + [work_marker | replace('{mark}', 'END'), machine_marker | replace('{mark}', 'BEGIN')]
+              + lookup('template', tpl ~ '/prompt-machine.md.j2').splitlines()
+              + [machine_marker | replace('{mark}', 'END')]) | join('\n') | length + 1,
+            'правила мастера': lookup('template', tpl ~ '/work-master.md.j2') | length,
+            'ревьюер': lookup('template', tpl ~ '/part-reviewer.md.j2') | length,
+          } | to_json }}
+EOF
+
 echo ""
 echo "→ Проверяю решения сторожа баз"
 "${ROOT_DIR}/scripts/test-guard.sh"

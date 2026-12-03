@@ -95,6 +95,7 @@ style_machine_dir: "{{ style_state_dir }}/machine"
 # перезаписывает шаблоны каждый прогон.
 style_work_dir: "{{ style_state_dir }}/work"
 style_work_marker: "<!-- ─────── vps-dev: как работать, пишет выкатка ─────── {mark} -->"
+style_machine_marker: "<!-- ─────── vps-dev: машина, пишет выкатка ─────── {mark} -->"
 style_claude_agents_dir: "/home/{{ style_user }}/.claude/agents"
 
 # Передача по порогу контекста. Субагент Claude Code живёт сотни ходов,
