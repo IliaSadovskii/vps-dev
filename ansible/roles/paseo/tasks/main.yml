@@ -94,13 +94,15 @@
     user: "{{ base_deploy_user }}"
     state: absent
 
-- name: Убрать версию aoe, выбранную на машине
-  # Её писала страница обновлений (roles/updates) в файл версий машины;
-  # службы aoe там больше нет, строка осталась бы мёртвой.
+- name: Убрать версии aoe и Paseo, выбранные на машине
+  # Их писала страница обновлений (roles/updates) в файл версий машины.
+  # aoe там больше нет, а Paseo ставится всегда последним (Р8 плана
+  # paseo-process): строки остались бы мёртвыми.
   ansible.builtin.lineinfile:
     path: "{{ updates_overrides_file }}"
-    regexp: '^aoe_version:'
+    regexp: '^{{ item }}:'
     state: absent
+  loop: [aoe_version, paseo_version]
 
 # --- сам Paseo ---------------------------------------------------------------
 
@@ -111,12 +113,13 @@
   check_mode: false
   when: ansible_check_mode
 
-- name: Пакет paseo {{ paseo_version }}
+- name: Пакет paseo — последняя версия
+  # Всегда последняя (Р8 плана paseo-process): вышла новая — ставится, и
+  # демон ниже перезапускается.
   community.general.npm:
     name: "@getpaseo/cli"
-    version: "{{ paseo_version }}"
     global: true
-    state: present
+    state: latest
   when: not (ansible_check_mode and not (paseo_npm_bin.stat.exists | default(false)))
   register: paseo_installed
 
