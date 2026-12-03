@@ -57,6 +57,20 @@ check() {
     last=$out
 }
 
+# raw <код> <вход>: вход хука как есть — для сбоев разбора. PATH_FOR_GUARD —
+# запуск с урезанным PATH.
+raw() {
+    local want=$1 got=0 out
+    count=$((count + 1))
+    out=$(printf '%s' "$2" \
+        | PATH="${PATH_FOR_GUARD:-$PATH}" GUARD_DESTRUCTIVE_DB_CONF="$conf" "$guard" 2>&1 >/dev/null) || got=$?
+    if [ "$got" != "$want" ]; then
+        echo "  ✖ ждали $want, вышло $got: вход «$2»"
+        bad=1
+    fi
+    last=$out
+}
+
 # says <слова>: что должно быть в тексте последнего отказа
 says() {
     if ! grep -qF -- "$1" <<<"$last"; then
@@ -81,8 +95,7 @@ check 0 "$other" "cd $stand && docker compose down -v --remove-orphans"
 check 0 "$task" "docker compose down -v"
 check 0 "$crm" "docker volume rm x"
 check 0 "$other" "docker volume rm listate-board341_postgres-data listate-board341_redis-data listate-price341_garage-data"
-check 0 "$other" "for s in listate-board341 listate-price341; do docker compose -p \$s down -v; done"
-check 0 "$other" "for v in listate-board341_caddy-data listate-board341_caddy-config; do docker volume rm \$v; done"
+check 0 "$other" "docker compose -p listate-board341 down -v && docker compose -p listate-price341 down -v"
 # Стенд задачи платформы — не платформа: имя проекта сверяется точно
 check 0 "$other" "ports run listate-platform-t16 -- docker compose down -v"
 check 0 "$other" "docker compose -p listate-contour-probe down -v"
@@ -110,16 +123,22 @@ database x'"
 check 0 "$other" "docker exec listate-postgres-1 dropdb bench; docker exec mz-pg dropdb y"
 check 0 "$other" "docker exec listate-postgres-1 dropdb bench
 dropdb other"
-# Чужие проекты и другие машины — тоже не защищённые стенды
+# Чужие проекты этой машины — тоже не защищённые стенды
 check 0 "$crm" "docker exec mz-pg psql -c 'drop database x'"
 check 0 "$crm" "cd ../realest && docker compose exec db dropdb x"
 check 0 "/projects/realest" "docker compose exec postgres dropdb listate_test"
-check 0 "$crm" "ssh prod docker exec listate-postgres-1 dropdb listate_test"
-check 0 "$crm" "DOCKER_HOST=ssh://x docker exec listate-postgres-1 dropdb listate_test"
-check 0 "$crm" "PGHOST=10.0.0.1 psql -c 'drop database listate_test'"
-check 0 "$crm" "psql postgres://u@h/d -c 'drop database listate_test'"
-# Порт базы на хосте сторож не разбирает (см. шапку сторожа)
+# Адрес этой же машины — не «другая машина»; порт базы на хосте сторож не
+# разбирает (см. шапку сторожа)
 check 0 "$crm" "dropdb -h 127.0.0.1 -p 8106 -U postgres listate_test"
+check 0 "$crm" "PGHOST=localhost psql -c 'drop database listate_test'"
+check 0 "$crm" "PGHOST=/var/run/postgresql psql -c 'drop database listate_test'"
+check 0 "$crm" "psql postgres://u@127.0.0.1:5432/d -c 'drop database listate_test'"
+check 0 "$crm" "psql --host=localhost -c 'drop database listate_test'"
+check 0 "$crm" "docker compose exec postgres pg_restore --clean -h ::1 -d listate /tmp/dump"
+check 0 "$crm" "psql 'postgres://u@[::1]:5432/d' -c 'drop database listate_test'"
+check 0 "$other" "docker --context default volume rm zadacha_data"
+check 0 "$other" "docker -H unix:///var/run/docker.sock volume rm zadacha_data"
+check 0 "$crm" "ssh prod uptime"
 
 # artisan и make — прежде «запрещено»
 check 0 "$crm" "php artisan migrate:fresh"
@@ -301,6 +320,63 @@ check 0 "" "docker volume rm zadacha_data"
 check 2 "$other" "docker exec \$(docker ps -qf name=postgres) psql -U postgres -c 'drop database server'"
 check 2 "$other" "docker exec -i \"\$(docker ps -qf name=postgres | head -1)\" dropdb -U postgres server"
 
+# Цель — переменная или подстановка: проект, контейнер или том не назван
+# прямо, и массовая уборка дойдёт до защищённого стенда
+check 2 "$other" "docker compose ls -q | while read p; do docker compose -p \"\$p\" down -v; done"
+says "стенды A и B"
+says "явно"
+check 2 "$other" "docker compose ls -q | grep listate | while read p; do docker compose -p \"\$p\" down -v; done"
+check 2 "$other" "docker volume ls -q | while read v; do docker volume rm \"\$v\"; done"
+says "явно"
+check 2 "$other" "docker compose -p \"\$PROJECT\" down -v"
+check 2 "$other" "docker compose --project-name=\$PROJECT down --volumes"
+check 2 "$other" "COMPOSE_PROJECT_NAME=\$PROJECT docker compose down -v"
+check 2 "$other" "ports run \"\$PROJECT\" -- docker compose down -v"
+check 2 "$other" "docker volume rm \"\${PROJECT}_crm-postgres-data\""
+check 2 "$other" "docker volume rm \$VOL"
+check 2 "$other" "PG=\$(docker ps -qf name=crm-postgres); docker exec \"\$PG\" dropdb -U postgres server"
+says "явно"
+check 2 "$other" "docker ps --format '{{.Names}}' | grep crm-postgres | xargs -I{} docker exec {} dropdb -U postgres server"
+check 2 "$other" "for c in \$(docker ps --format '{{.Names}}' | grep postgres); do docker exec \$c psql -U postgres -c 'drop database if exists bench'; done"
+check 2 "$other" "docker ps --format '{{.Names}}' | grep crm | while read c; do docker exec \"\$c\" php artisan migrate:fresh --force; done"
+check 2 "$other" "for p in \$(docker compose ls -q); do docker compose -p \$p exec -T postgres dropdb -U listate bench; done"
+check 2 "$other" "docker exec -i -u postgres \"\$C\" dropdb bench"
+check 2 "$other" "docker exec -w /app \$C php artisan db:wipe"
+# Список в for — та же переменная: стенды называют прямо, командами через &&
+check 2 "$other" "for s in listate-board341 listate-price341; do docker compose -p \$s down -v; done"
+check 2 "$other" "for v in listate-board341_caddy-data listate-board341_caddy-config; do docker volume rm \$v; done"
+# Переменная не в цели — не помеха: имя базы, пароль, путь тома
+check 0 "$crm" "docker compose exec postgres dropdb -U listate \"\$DB\""
+check 0 "$other" "docker exec -e PGPASSWORD=\$PW listate-postgres-1 dropdb -U listate bench"
+check 0 "$other" "docker exec listate-postgres-1 psql -U listate -c \"drop database \$DB\""
+check 0 "$other" "docker run --rm -v \$(pwd):/work -v \"\$PWD/dump\":/dump zadacha-app php artisan migrate:fresh"
+
+# ═══ Другая машина ═════════════════════════════════════════════════════════
+
+# Решение владельца — про стенды и тестовые базы этой машины; на другой
+# стирающее запускает он сам
+check 2 "$crm" "ssh prod docker exec listate-postgres-1 dropdb listate_test"
+says "друг"
+says "владелец"
+check 2 "$crm" "DOCKER_HOST=ssh://x docker exec listate-postgres-1 dropdb listate_test"
+says "друг"
+check 2 "$crm" "PGHOST=10.0.0.1 psql -c 'drop database listate_test'"
+says "друг"
+check 2 "$crm" "psql postgres://u@h/d -c 'drop database listate_test'"
+says "друг"
+check 2 "$crm" "psql 'postgresql://u:secret@db.example.com:5432/d?sslmode=require' -c 'truncate users'"
+check 2 "$other" "docker -H ssh://prod volume rm zadacha_data"
+check 2 "$other" "docker --log-level debug -H ssh://prod volume rm zadacha_data"
+check 2 "$crm" "psql 'postgres://u@[2001:db8::1]:5432/d' -c 'drop database listate_test'"
+check 2 "$other" "docker --host=tcp://10.0.0.1:2375 compose -p zadacha down -v"
+check 2 "$other" "docker --context prod compose -p zadacha down -v"
+check 2 "$crm" "dropdb -h db.example.com -U postgres listate_test"
+check 2 "$crm" "psql --host 10.0.0.1 -c 'drop database listate_test'"
+check 2 "$other" "ssh -t prod 'cd /srv/app && docker compose down -v'"
+check 2 "$other" "ssh prod php artisan migrate:fresh --force"
+# И с пустым списком стендов: он про эту машину
+check 2 "$crm" "ssh prod docker exec listate-postgres-1 dropdb listate_test" "$tmp/empty.conf"
+
 # ═══ Список стендов ════════════════════════════════════════════════════════
 
 # Пустой — беречь нечего
@@ -314,6 +390,43 @@ check 0 "$crm" "docker compose ps" "$tmp/absent.conf"
 check 2 "$crm" "make fresh" "$tmp/broken.conf"
 says "не имя compose-проекта"
 check 0 "$crm" "git status" "$tmp/broken.conf"
+# Каталог или нечитаемый файл на месте списка — как «файла нет»
+mkdir "$tmp/dir.conf"
+check 2 "$crm" "docker compose down -v" "$tmp/dir.conf"
+says "списка защищённых стендов нет"
+check 0 "$crm" "docker compose ps" "$tmp/dir.conf"
+cp "$conf" "$tmp/secret.conf"
+chmod 000 "$tmp/secret.conf"
+# root читает и такой файл — там пример ничего не проверил бы
+if [ ! -r "$tmp/secret.conf" ]; then
+    check 2 "$crm" "docker compose down -v" "$tmp/secret.conf"
+    says "списка защищённых стендов нет"
+fi
+# Последняя строка без перевода строки — тоже стенд
+printf '# список\nzadacha стенд задачи\nlistate-contour стенды A и B' > "$tmp/tail.conf"
+check 2 "$other" "docker compose -p listate-contour down -v" "$tmp/tail.conf"
+says "стенды A и B"
+check 2 "$other" "docker volume rm zadacha_data" "$tmp/tail.conf"
+printf 'listate-contour' > "$tmp/bare.conf"
+check 2 "$other" "docker volume rm listate-contour_crm-postgres-data" "$tmp/bare.conf"
+
+# ═══ Сбой самого сторожа ═══════════════════════════════════════════════════
+
+# Не разобрал запрос — не знает, что за команда, и не пускает
+raw 2 'не JSON: docker compose -p listate-contour down -v'
+says "не разобрал"
+raw 2 '{"tool_input": {"command": "docker volume rm listate-contour_crm-postgres-data"'
+raw 2 ''
+raw 2 '"docker compose down -v"'
+raw 2 '[]'
+# Запрос без команды — не сбой
+raw 0 '{"cwd": "/projects", "tool_input": {}}'
+raw 0 '{"cwd": "/projects", "tool_input": {"command": "ls"}}'
+# Нет jq — тот же отказ; в PATH только то, без чего скрипт не стартует
+mkdir "$tmp/nojq"
+for tool in bash cat; do ln -s "$(command -v "$tool")" "$tmp/nojq/$tool"; done
+PATH_FOR_GUARD="$tmp/nojq" raw 2 '{"cwd": "/projects", "tool_input": {"command": "ls"}}'
+says "jq"
 
 [ "$bad" -eq 0 ] || exit 1
 echo "  ✔ сторож баз: примеры сходятся ($count)"
