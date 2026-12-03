@@ -154,12 +154,15 @@ state twins "" "$(volume proj-twin_data proj-twin)"
 gc twins; later twins; gc twins
 volumes twins "proj-twin_data" "у проекта жива одна из папок"
 
-# 7. Тома без проекта compose — не трогаются: именованный руками и безымянный.
+# 7. Тома без проекта compose: именованный руками не трогается никогда,
+#    безымянный без контейнера уходит после выдержки (как у prune самого Docker).
 case_dir bare
 anon=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 state bare "" "$(volume hand-made), $(volume $anon)"
-gc bare; later bare; gc bare
-volumes bare "$anon hand-made" "тома без проекта compose"
+gc bare
+volumes bare "$anon hand-made" "безымянный том до выдержки ждёт"
+later bare; gc bare
+volumes bare "hand-made" "безымянный том после выдержки снесён, именованный руками остался"
 
 if [ "$bad" -ne 0 ]; then
     exit 1
