@@ -56,7 +56,7 @@
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
-  loop: [review, master]
+  loop: [review, master, executor]
 
 - name: Как работать — общие правила для любого агента и проекта
   # Стиль работы владельца, не зависит ни от стека, ни от проекта
@@ -86,7 +86,7 @@
     # :8071, и текст человека не должен слипаться с нашим блоком.
     # Переносом строки в маркере это не решается: blockinfile тогда не
     # находит свой же блок и дописывает второй (проверено).
-    marker: "<!-- ─────── vps-dev: машина, пишет выкатка ─────── {mark} -->"
+    marker: "{{ style_machine_marker }}"
     block: "{{ lookup('template', 'prompt-machine.md.j2') }}"
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
@@ -153,35 +153,12 @@
     owner: root
     group: root
     mode: '0755'
-  register: style_context_handoff_file
 
-- name: Сторож команд, стирающих базу (guard-destructive-db)
-  ansible.builtin.copy:
-    src: guard-destructive-db
-    dest: "{{ style_install_dir }}/guard-destructive-db"
-    owner: root
-    group: root
-    mode: '0755'
-
-- name: Сторож арх-тестов и решений плана (guard-decisions)
-  # Субагент не правит tests/Arch и раздел «Решения» плана, кроме
-  # разрешения в задании; почему и как — в docstring скрипта.
-  ansible.builtin.copy:
-    src: guard-decisions
-    dest: "{{ style_install_dir }}/guard-decisions"
-    owner: root
-    group: root
-    mode: '0755'
-  register: style_guard_decisions_file
-
-- name: Хук фона субагентов (agent-background)
-  # Почему из главной сессии — фон, а изнутри субагента — нет: в docstring скрипта.
-  ansible.builtin.copy:
-    src: agent-background
-    dest: "{{ style_install_dir }}/agent-background"
-    owner: root
-    group: root
-    mode: '0755'
+- name: Без прежнего списка сторожа баз
+  # Сторож баз снят (план paseo-process, Р6): vps-dev не знает проектов.
+  ansible.builtin.file:
+    path: /etc/vps-dev/guard-destructive-db.conf
+    state: absent
 
 - name: Каталог своих типов субагентов Claude Code  # noqa: risky-file-permissions
   # После «Каталоги CLI»: ~/.claude уже есть и принадлежит style_user.
@@ -195,9 +172,9 @@
 - name: Свои типы субагентов — ревьюер и исследователь
   # omitClaudeMd: общий промпт (правила мастера и исполнителя) им не
   # нужен — свои правила в теле, остальное в задании; так каждая роль
-  # грузит своё (план executor-questions, Р9). Правила ревьюера — один
-  # текст part-reviewer.md.j2: его же включает шаблон review.md для
-  # других CLI. Чужие файлы в каталоге не трогаем; файл с нашим именем перед заменой сохраняется копией (backup). omitClaudeMd — с
+  # грузит своё (план executor-questions, Р9). Правила ревьюера и
+  # исследователя — part-reviewer.md.j2 и part-researcher.md.j2: те же
+  # тексты берут профили Paseo (ниже). Чужие файлы в каталоге не трогаем; файл с нашим именем перед заменой сохраняется копией (backup). omitClaudeMd — с
   # Claude Code 2.1.271 (code.claude.com/docs/en/sub-agents, прочитано
   # 2026-11-24; на машине 2.1.326).
   ansible.builtin.template:
@@ -210,6 +187,80 @@
     mode: '0644'
   loop: [reviewer, researcher]
   register: style_claude_agents
+
+# ═══ Paseo: профили ролей ════════════════════════════════════════════
+# Зачем и почему через `paseo daemon config set` — в defaults
+# (style_paseo_profiles).
+
+- name: Есть ли config.json Paseo
+  ansible.builtin.stat:
+    path: "{{ style_paseo_home }}/config.json"
+  register: style_paseo_config
+
+- name: Прочитать config.json Paseo
+  ansible.builtin.slurp:
+    src: "{{ style_paseo_home }}/config.json"
+  register: style_paseo_raw
+  when: style_paseo_config.stat.exists
+
+- name: Текущие профили и провайдеры Paseo
+  ansible.builtin.set_fact:
+    style_paseo_now: >-
+      {{ (style_paseo_raw.content | b64decode | from_json)
+         if style_paseo_config.stat.exists else {} }}
+
+- name: Чужие профили Paseo — как есть
+  # Свой профиль — по id; его выкатка ставит заново (промпт мог поменяться).
+  ansible.builtin.set_fact:
+    style_paseo_profiles_want: >-
+      {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+         | rejectattr('id', 'in', style_paseo_profiles | map(attribute='id') | list) | list }}
+
+- name: Свои профили Paseo — мастер, исполнитель, ревьюер, исследователь
+  ansible.builtin.set_fact:
+    style_paseo_profiles_want: >-
+      {{ style_paseo_profiles_want + [{
+           'id': item.id,
+           'name': item.name,
+           'provider': item.provider,
+           'model': style_paseo_model,
+           'modeId': style_paseo_mode,
+           'systemPrompt': lookup('ansible.builtin.template', item.prompt) | trim,
+           'notes': item.notes}] }}
+  loop: "{{ style_paseo_profiles }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Свои провайдеры и профили в config.json Paseo
+  # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
+  # перезапуска демона перечитывает его (сессии агентов не рвутся). Демон
+  # не запущен — сохранит, применит при старте. От владельца файла.
+  ansible.builtin.command:
+    argv:
+      - paseo
+      - daemon
+      - config
+      - set
+      - --home
+      - "{{ style_paseo_home }}"
+      - "{{ item.path }}"
+      - "{{ item.want | to_json }}"
+  # Провайдеры Paseo задаёт только целиком (ключи у них свои): чужие —
+  # из файла как есть, свои — заново.
+  loop:
+    - path: agents.providers
+      now: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true) }}"
+      want: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true)
+                | combine(style_paseo_providers) }}"
+    - path: daemon.agentProfiles
+      now: "{{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([]) }}"
+      want: "{{ style_paseo_profiles_want }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: item.now != item.want
+  become: true
+  become_user: "{{ style_user }}"
+  changed_when: true
 
 - name: Сохранить источник и контрольные суммы правил работы
   ansible.builtin.template:
@@ -305,8 +356,10 @@
           timeout: 10
 
 - name: Чужие группы хуков PreToolUse — начать с пустого
-  # Как с PostToolBatch: своя группа — один хук с одним из сторожей, в том числе
-  # по прежнему пути в ~/.claude/hooks, где он жил до переноса в репозиторий.
+  # Своих хуков в PreToolUse больше нет: guard-decisions и agent-background
+  # сняты по Р5, сторож баз — по Р6 плана paseo-process. Их группы (один
+  # хук с командой снятого, в том числе по прежнему пути в ~/.claude/hooks)
+  # уходят из файла; чужие остаются как были.
   ansible.builtin.set_fact:
     style_claude_pre_others: []
 
@@ -325,31 +378,15 @@
                  '/home/' ~ style_user ~ '/.claude/hooks/guard-destructive-db.sh',
                  '/home/' ~ style_user ~ '/.claude/hooks/agent-background.sh'])
 
-- name: Желаемые сторожа и хук фона в PreToolUse
+- name: PreToolUse — только чужие группы
+  # Не осталось чужих — события в файле нет вовсе, как без нас.
   ansible.builtin.set_fact:
     style_claude_want: >-
-      {{ style_claude_want | combine({'hooks': (style_claude_want.hooks | default({}, true)) | combine({
-           'PreToolUse': style_claude_pre_others
-                         + [style_claude_background_hook, style_claude_guard_hook, style_claude_decisions_hook]})}) }}
-  vars:
-    style_claude_background_hook:
-      matcher: Agent
-      hooks:
-        - type: command
-          command: "{{ style_install_dir }}/agent-background"
-          timeout: 10
-    style_claude_guard_hook:
-      matcher: Bash
-      hooks:
-        - type: command
-          command: "{{ style_install_dir }}/guard-destructive-db"
-          timeout: 10
-    style_claude_decisions_hook:
-      matcher: "Edit|Write|NotebookEdit|Bash"
-      hooks:
-        - type: command
-          command: "{{ style_install_dir }}/guard-decisions"
-          timeout: 10
+      {{ style_claude_want | combine({'hooks':
+           ((style_claude_want.hooks | default({}, true)) | dict2items
+            | rejectattr('key', 'equalto', 'PreToolUse') | items2dict)
+           | combine({'PreToolUse': style_claude_pre_others} if style_claude_pre_others else {})},
+           recursive=false) }}
 
 - name: Ключи outputStyle, skillOverrides и свои хуки в settings.json, без хуков aoe
   # Файлом владеет сам Claude Code (тема, уведомления, чужие хуки), поэтому
@@ -368,70 +405,15 @@
     state: absent
   loop: [guard-destructive-db.sh, agent-background.sh]
 
-- name: Живая проверка хуков (hook-probe)
-  # Claude Code может поменять формат журнала или раскладку каталогов, а
-  # хуки ошибки глотают нарочно и тогда тихо перестают работать. Проба
-  # гоняет установленный хук на свежем журнале субагента этой машины; что
-  # и как проверяется — в docstring скрипта.
-  ansible.builtin.copy:
-    src: hook-probe
-    dest: "{{ style_install_dir }}/hook-probe"
-    owner: root
-    group: root
-    mode: '0755'
-  register: style_hook_probe_file
-
-- name: Где в роли лежит версия новее установленной (хук или проба)
-  # В check-режиме новая версия ещё не встала, проверен прежний хук: его
-  # сбой — предупреждение, а не падение выкатки.
-  ansible.builtin.set_fact:
-    style_hook_new:
-      context-handoff: "{{ style_context_handoff_file.changed or style_hook_probe_file.changed }}"
-      guard-decisions: "{{ style_guard_decisions_file.changed or style_hook_probe_file.changed }}"
-
-- name: Хуки context-handoff и guard-decisions работают на живых журналах
-  # От владельца журналов: журналы только читаются, хук идёт с временным
-  # HOME. И при выкатке, и в make check. Вывод: ok / silent / moved —
-  # проверено; skip — проверить было нечем.
-  ansible.builtin.command:
-    argv:
-      - "{{ style_install_dir }}/hook-probe"
-      - "{{ item }}"
-      - "{{ style_install_dir }}/{{ item }}"
-      - "/home/{{ style_user }}"
-  loop: [context-handoff, guard-decisions]
-  become: true
-  become_user: "{{ style_user }}"
-  register: style_hook_probes
-  check_mode: false
-  changed_when: false
-  failed_when: false
-
-- name: Сбой живой проверки хуков — выкатка упадёт в конце (post_tasks в site.yml)
-  # Не fail здесь: остальные роли должны примениться, а итог выкатки —
-  # красный (решение владельца 2026-11-11, план decisions-hold, Р10а).
-  ansible.builtin.set_fact:
-    style_hook_probe_failures: >-
-      {{ style_hook_probe_failures | default([]) + [item.item ~ ': '
-         ~ ((item.stdout | default('', true)) ~ ' ' ~ (item.stderr | default(item.msg | default(''), true))) | trim] }}
-  loop: "{{ style_hook_probes.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-  when:
-    - item.rc | default(1) != 0 or item.stdout | default('') is match('(silent|moved):')
-    - not (ansible_check_mode and style_hook_new[item.item] | bool)
-
-- name: ВНИМАНИЕ — живая проверка хука не прошла (проверка шла по прежней версии)
-  ansible.builtin.debug:
-    msg: >-
-      {{ item.item }}: в роли лежит другая версия хука или пробы — она встанет при выкатке;
-      проверен установленный: {{ item.stdout | default(item.msg | default(''), true) | trim }}
-  loop: "{{ style_hook_probes.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-  when:
-    - item.rc | default(1) != 0 or item.stdout | default('') is match('(silent|moved):')
-    - ansible_check_mode and style_hook_new[item.item] | bool
+- name: Без снятых хуков и пробы хуков
+  # План paseo-process: запрет исполнителю править арх-тесты и «Решения»
+  # держит правило, а не хук (Р5); сторожа баз нет, vps-dev не знает
+  # проектов (Р6); живая проба была только для хуков. После записи
+  # settings.json: до неё хуки ещё ссылаются на эти файлы.
+  ansible.builtin.file:
+    path: "{{ style_install_dir }}/{{ item }}"
+    state: absent
+  loop: [guard-destructive-db, guard-decisions, agent-background, hook-probe]
 
 # ═══ Служба ══════════════════════════════════════════════════════════
 
