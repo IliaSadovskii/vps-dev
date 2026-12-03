@@ -2,7 +2,7 @@
   "worktree": {
     "setup": ["scripts/workspace-up"],
     "teardown": ["scripts/workspace-down"],
-    "teardownTimeoutMs": 120000
+    "teardownTimeoutMs": 60000
   },
   "scripts": {
     "test": { "command": "__TEST__" },
