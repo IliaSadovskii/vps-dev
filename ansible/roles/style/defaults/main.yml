@@ -133,7 +133,7 @@ style_paseo_mode: bypassPermissions
 # Исполнителю — переменная окружения: признак для хука context-handoff
 # (имя и значение зашиты в хуке, ROLE_ENV). Ревьюеру и исследователю —
 # запрет инструментов правки (disallowedTools Claude Code); Bash остаётся —
-# он нужен для git diff, запросов к стенду и чтения, так что запрет — от
+# он нужен для git diff, запросов к рабочему месту и чтения, так что запрет — от
 # ошибки, а не от умысла.
 style_paseo_providers:
   claude-executor:
@@ -162,7 +162,7 @@ style_paseo_profiles:
     prompt: part-reviewer.md.j2
     notes: >-
       Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,
-      решения, объём (дифф), стенд.
+      решения, объём (дифф), рабочее место.
   - id: vps-dev-researcher
     name: Исследователь
     provider: claude-readonly
