@@ -154,28 +154,11 @@
     group: root
     mode: '0755'
 
-- name: Каталог настроек vps-dev
-  ansible.builtin.file:
-    path: /etc/vps-dev
-    state: directory
-    owner: root
-    group: root
-    mode: '0755'
-
 - name: Без прежнего списка сторожа баз
-  # Сторож читает файл ценных данных машины (роль dockergc, Р6 плана
-  # paseo-process); список из репозитория больше не нужен.
+  # Сторож баз снят (план paseo-process, Р6): vps-dev не знает проектов.
   ansible.builtin.file:
     path: /etc/vps-dev/guard-destructive-db.conf
     state: absent
-
-- name: Сторож ценных данных (guard-destructive-db)
-  ansible.builtin.copy:
-    src: guard-destructive-db
-    dest: "{{ style_install_dir }}/guard-destructive-db"
-    owner: root
-    group: root
-    mode: '0755'
 
 - name: Каталог своих типов субагентов Claude Code  # noqa: risky-file-permissions
   # После «Каталоги CLI»: ~/.claude уже есть и принадлежит style_user.
@@ -373,10 +356,10 @@
           timeout: 10
 
 - name: Чужие группы хуков PreToolUse — начать с пустого
-  # Как с PostToolBatch: своя группа — один хук с одним из сторожей, в том числе
-  # по прежнему пути в ~/.claude/hooks, где он жил до переноса в репозиторий.
-  # Своими считаются и снятые хуки guard-decisions и agent-background (план
-  # paseo-process, Р5): их группы уходят из файла и обратно не ставятся.
+  # Своих хуков в PreToolUse больше нет: guard-decisions и agent-background
+  # сняты по Р5, сторож баз — по Р6 плана paseo-process. Их группы (один
+  # хук с командой снятого, в том числе по прежнему пути в ~/.claude/hooks)
+  # уходят из файла; чужие остаются как были.
   ansible.builtin.set_fact:
     style_claude_pre_others: []
 
@@ -395,18 +378,15 @@
                  '/home/' ~ style_user ~ '/.claude/hooks/guard-destructive-db.sh',
                  '/home/' ~ style_user ~ '/.claude/hooks/agent-background.sh'])
 
-- name: Желаемый сторож баз в PreToolUse
+- name: PreToolUse — только чужие группы
+  # Не осталось чужих — события в файле нет вовсе, как без нас.
   ansible.builtin.set_fact:
     style_claude_want: >-
-      {{ style_claude_want | combine({'hooks': (style_claude_want.hooks | default({}, true)) | combine({
-           'PreToolUse': style_claude_pre_others + [style_claude_guard_hook]})}) }}
-  vars:
-    style_claude_guard_hook:
-      matcher: Bash
-      hooks:
-        - type: command
-          command: "{{ style_install_dir }}/guard-destructive-db"
-          timeout: 10
+      {{ style_claude_want | combine({'hooks':
+           ((style_claude_want.hooks | default({}, true)) | dict2items
+            | rejectattr('key', 'equalto', 'PreToolUse') | items2dict)
+           | combine({'PreToolUse': style_claude_pre_others} if style_claude_pre_others else {})},
+           recursive=false) }}
 
 - name: Ключи outputStyle, skillOverrides и свои хуки в settings.json, без хуков aoe
   # Файлом владеет сам Claude Code (тема, уведомления, чужие хуки), поэтому
@@ -426,13 +406,14 @@
   loop: [guard-destructive-db.sh, agent-background.sh]
 
 - name: Без снятых хуков и пробы хуков
-  # План paseo-process, Р5: запрет исполнителю править арх-тесты и «Решения»
-  # держит правило, а не хук; живая проба была только для хуков. После
-  # записи settings.json: до неё хуки ещё ссылаются на эти файлы.
+  # План paseo-process: запрет исполнителю править арх-тесты и «Решения»
+  # держит правило, а не хук (Р5); сторожа баз нет, vps-dev не знает
+  # проектов (Р6); живая проба была только для хуков. После записи
+  # settings.json: до неё хуки ещё ссылаются на эти файлы.
   ansible.builtin.file:
     path: "{{ style_install_dir }}/{{ item }}"
     state: absent
-  loop: [guard-decisions, agent-background, hook-probe]
+  loop: [guard-destructive-db, guard-decisions, agent-background, hook-probe]
 
 # ═══ Служба ══════════════════════════════════════════════════════════
 

@@ -128,11 +128,7 @@ sys.exit(bad)
 EOF
 
 echo ""
-echo "→ Проверяю решения сторожа баз"
-"${ROOT_DIR}/scripts/test-guard.sh"
-
-echo ""
-echo "→ Проверяю, чьи тома не сносит уборка Docker"
+echo "→ Проверяю, чьи тома сносит уборка Docker"
 "${ROOT_DIR}/scripts/test-docker-gc.sh"
 
 echo ""
