@@ -67,6 +67,10 @@ run again - "$(sub a1 general-purpose)" "$limit" "$step"
 usage "$session/subagents/agent-e1.jsonl" 5000
 run silent - "$(sub e1 Explore)" "$limit" "$step"
 run silent - "$(sub e1 fork)" "$limit" "$step"
+# Ревьюер и исследователь — не исполнители: им передача не нужна (Р5а)
+run silent - "$(sub e1 reviewer)" "$limit" "$step"
+run silent - "$(sub e1 researcher)" "$limit" "$step"
+run silent executor "$(sub e1 reviewer)" "$limit" "$step"
 # Субагент внутри исполнителя Paseo — по своему журналу, как любой субагент
 usage "$session/subagents/agent-a2.jsonl" 1200
 run remind executor "$(sub a2 general-purpose)" "$limit" "$step"
