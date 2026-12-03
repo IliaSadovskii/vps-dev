@@ -42,7 +42,7 @@ shift; p="${COMPOSE_PROJECT_NAME:-}"
 [ "$1" != -p ] || { p="$2"; shift 2; }
 [ -n "$p" ] || p=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env)
 case "$1" in
-  up)   pwd -P > "$d/$p" ;;
+  up)   w=$(pwd -P); [[ "${COMPOSE_FILE:-}" != */* ]] || w="$w/${COMPOSE_FILE%/*}"; echo "$w" > "$d/$p" ;;
   down) rm -f "$d/$p"; echo "$p" >> "$FAKE_STATE/downed" ;;
 esac
 EOF
@@ -69,6 +69,7 @@ name_b="contour-report-for-the-whole-quarter-b"
 git -C "$main" worktree add -q "$tmp/$name_a" -b a
 git -C "$main" worktree add -q "$tmp/$name_b" -b b
 git -C "$main" worktree add -q "$tmp/contour" -b c
+git -C "$main" worktree add -q "$tmp/nested" -b n
 
 bad=0
 check() { if eval "$2"; then echo "  ✔ $1"; else echo "  ✖ $1"; bad=1; fi; }
@@ -91,6 +92,14 @@ check "имя арендатора укладывается в пределы po
 ws "$tmp/$name_a" workspace-down && ws "$tmp/$name_a" workspace-down
 check "своё место убрано: контейнеры и блок" '[ ! -f "$st/docker/$ta" ] && [ ! -f "$st/ports/$ta" ]'
 ws "$tmp/$name_b" workspace-down
+
+# compose в подпапке копии: метка working_dir — <копия>/sub, место всё равно своё.
+COMPOSE_FILE=sub/compose.yaml ws "$tmp/nested" workspace-up
+tn=$(tenant_of "$tmp/nested")
+COMPOSE_FILE=sub/compose.yaml ws "$tmp/nested" workspace-up && r=0 || r=$?
+check "compose в подпапке: повторный up — своё место" '[ $r -eq 0 ]'
+COMPOSE_FILE=sub/compose.yaml ws "$tmp/nested" workspace-down && r=0 || r=$?
+check "compose в подпапке: down убирает своё место" '[ $r -eq 0 ] && [ ! -f "$st/docker/$tn" ] && [ ! -f "$st/ports/$tn" ]'
 
 # Чужой проект с именем «<проект>-<имя копии>» (как app-contour у соседа).
 echo /projects/elsewhere > "$st/docker/app-contour"; echo 8070 > "$st/ports/app-contour"

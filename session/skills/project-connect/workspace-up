@@ -23,9 +23,13 @@ tenant="$PROJECT-ws-${slug:+$slug-}$(printf '%s' "$here" | sha1sum | cut -c1-6)"
 own=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -1) || true
 dirs=$(docker ps -a --filter "label=com.docker.compose.project=$tenant" \
        --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
-if grep -vxqF -e "$here" -e '' <<< "$dirs"; then
-    echo "Проект docker «$tenant» поднят из другой папки — не трогаю." >&2; exit 1
-fi
+# Своё — поднятое из этой копии или её подпапки (COMPOSE_FILE=sub/compose.yaml).
+while IFS= read -r d; do
+    case "$d" in
+        "" | "$here" | "$here"/*) ;;
+        *) echo "Проект docker «$tenant» поднят из другой папки ($d) — не трогаю." >&2; exit 1 ;;
+    esac
+done <<< "$dirs"
 
 set_env() {
     if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
