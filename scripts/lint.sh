@@ -132,6 +132,10 @@ echo "→ Проверяю решения сторожа баз"
 "${ROOT_DIR}/scripts/test-guard.sh"
 
 echo ""
+echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
+"${ROOT_DIR}/scripts/test-context-handoff.sh"
+
+echo ""
 echo "→ Проверяю решения сторожа арх-тестов и решений плана"
 "${ROOT_DIR}/scripts/test-guard-decisions.sh"
 
