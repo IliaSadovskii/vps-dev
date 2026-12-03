@@ -283,13 +283,34 @@ downed ""; stays a; says "$stands/a (проект listate-contour защищён
 guard
 downed ""; stays a; logged "$stands/a (проект listate-contour защищён"
 
-start "проект, поднятый через ссылку из копии, копии не принадлежит"
+# Снеси сторож такую копию — рабочий каталог проекта «исчез» бы, и уборка
+# Docker следом сняла бы его контейнеры как осиротевшие.
+start "проект, поднятый через ссылку из копии, — чужой: не гасится, копия остаётся и названа"
 plain pile
 ln -s "$box/platform" "$stands/pile/platform"; idle "$stands/pile"
 container live "$stands/pile/platform"
+guard --dry-run
+downed ""; stays pile
+says "$stands/pile (проект live поднят через ссылку из копии: $stands/pile/platform → $box/platform)"
 guard
-downed ""; gone pile
-[ -d "$box/platform" ] || flunk "снесена папка, на которую вела ссылка"
+downed ""; stays pile; logged "проект live поднят через ссылку из копии"
+[ -L "$stands/pile/platform" ] || flunk "ссылка из копии снесена"
+
+start "том, подключённый через ссылку из копии, держит её: копия остаётся и названа"
+plain pile
+ln -s "$box/platform" "$stands/pile/data"; idle "$stands/pile"
+container other "$box/platform" "$stands/pile/data/files"
+guard
+downed ""; stays pile
+says "$stands/pile (том проекта other подключён через ссылку из копии: $stands/pile/data/files → $box/platform/files)"
+
+start "свой проект не гасится, пока из копии через ссылку поднят чужой"
+plain pile
+ln -s "$box/platform" "$stands/pile/platform"; idle "$stands/pile"
+container stand-pile "$stands/pile"
+container live "$stands/pile/platform"
+guard
+downed ""; stays pile; says "проект live поднят через ссылку из копии"
 
 start "Docker не ответил — копии не разбираются вовсе"
 copy a
