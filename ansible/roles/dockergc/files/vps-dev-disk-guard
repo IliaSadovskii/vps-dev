@@ -17,18 +17,32 @@
 #       - в её корне нет пометки KEEP_MARKER (.stand-keep): её ставит тот,
 #         кто держит копию долго и намеренно, например полоса контура CRM,
 #         которая может стоять погашенной сутками;
-#       - ни один работающий контейнер не поднят из неё и не подключает
-#         её томом (полоса контура поднимается из папки платформы, а код
-#         берёт из копии), ни один процесс не стоит в ней рабочим каталогом;
+#       - ни один процесс не стоит в ней рабочим каталогом;
+#       - её не подключает томом работающий контейнер чужого проекта —
+#         поднятого из другой папки (полоса контура поднимается из папки
+#         платформы, а код берёт из копии): чужой проект сторож не гасит;
 #       - в git ничего не теряется: нет незакоммиченных правок и
 #         неотслеживаемых файлов, нет коммитов вне веток и удалённого
 #         репозитория, нет stash у самостоятельного клона. У worktree
 #         коммиты живут в основном репозитории и с копией не пропадают.
-#     Копию с несохранённой работой сторож не трогает никогда — только
-#     называет в журнале и в уведомлении. В /tmp смотрит лишь на каталоги
-#     верхнего уровня с .git: прочий мусор /tmp — забота systemd-tmpfiles.
+#     Свои работающие контейнеры копию НЕ спасают. Compose-проекты,
+#     поднятые из неё (`com.docker.compose.project.working_dir` внутри
+#     копии), сторож сначала гасит — `docker compose -p <проект> down`, без
+#     удаления томов — и только потом сносит копию. Раньше копию с
+#     контейнерами он пропускал, и её не подбирал никто: агент поднял стенд,
+#     закончил сессию, не убрав, — и десять таких стендов CRM по 2–5 суток
+#     держали половину памяти машины. Кто держит стенд намеренно, ставит
+#     KEEP_MARKER.
+#     Копия остаётся и названа в журнале и в уведомлении, когда: в ней
+#     несохранённая работа (такую сторож не трогает никогда и её проекты не
+#     гасит); проект не погас; проект под тем же именем поднят ещё и из
+#     другой папки — `down` по имени снял бы и те контейнеры.
+#     В /tmp смотрит лишь на каталоги верхнего уровня с .git: прочий мусор
+#     /tmp — забота systemd-tmpfiles.
 #     После сноса копий зовётся vps-dev-docker-gc: остановленные контейнеры
-#     снесённой копии и их тома он снимает правилом «осиротевший проект».
+#     снесённой копии и их тома он снимает правилом «осиротевший проект»,
+#     тома погашенных проектов — своим правилом о томах без контейнеров,
+#     через выдержку.
 #
 #  2. Заполненность. Выше THRESHOLD процентов — жёсткий проход: весь кэш
 #     сборки и все образы без контейнеров (`vps-dev-docker-gc --hard`),
@@ -39,7 +53,7 @@
 #     что убрано. Если и после прохода выше порога — второе уведомление
 #     с крупнейшими каталогами, не чаще NOTIFY_EVERY_HOURS.
 #
-# --dry-run: показать, что снеслось бы, ничего не трогая.
+# --dry-run: показать, что было бы погашено и снесено, ничего не трогая.
 
 import json
 import os
@@ -65,6 +79,7 @@ DRY_RUN = "--dry-run" in sys.argv
 DEPLOY_UID = pwd.getpwnam(DEPLOY_USER).pw_uid
 SKIP_SCAN = ("node_modules", "vendor")
 KEEP_MARKER = ".stand-keep"
+DOWN_TIMEOUT = 300  # секунд на `docker compose down` одного проекта
 
 
 def sh(*args, user=None):
@@ -114,18 +129,49 @@ def busy_paths():
     return paths
 
 
-def running_workdirs():
-    ids = sh("docker", "ps", "-q").stdout.split()
+def containers():
+    """Все контейнеры машины: работает ли, compose-проект, его рабочий
+    каталог, каталоги, подключённые томом."""
+    ids = sh("docker", "ps", "-aq").stdout.split()
     if not ids:
-        return set()
-    data = json.loads(sh("docker", "inspect", *ids).stdout or "[]")
-    dirs = {((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project.working_dir") for c in data}
-    dirs |= {m.get("Source") for c in data for m in c.get("Mounts") or [] if m.get("Type") == "bind"}
-    return dirs - {None, ""}
+        return []
+    found = []
+    for c in json.loads(sh("docker", "inspect", *ids).stdout or "[]"):
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        found.append({
+            "running": bool((c.get("State") or {}).get("Running")),
+            "project": labels.get("com.docker.compose.project") or "",
+            "workdir": labels.get("com.docker.compose.project.working_dir") or "",
+            "binds": [m.get("Source") or "" for m in c.get("Mounts") or [] if m.get("Type") == "bind"],
+        })
+    return found
 
 
 def inside(child, parent):
     return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def touching(path, found):
+    """Работающие контейнеры, поднятые из копии или подключающие её томом."""
+    return [c for c in found if c["running"]
+            and (inside(c["workdir"], path) or any(inside(b, path) for b in c["binds"]))]
+
+
+def compose_down(project):
+    """Погасить compose-проект. Пустая строка — погашен, иначе причина."""
+    # Только по имени: контейнеры и сети проекта compose находит по меткам.
+    # Файлы стенда ему не показываем (cwd — корень): без окружения
+    # `ports run` они не разбираются (${APP_PORT:?…}). Без -v: тома остаются
+    # и дальше идут по правилам vps-dev-docker-gc.
+    try:
+        res = subprocess.run(["docker", "compose", "-p", project, "down"],
+                             capture_output=True, text=True, cwd="/", timeout=DOWN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return f"down не уложился в {DOWN_TIMEOUT} с"
+    if res.returncode:
+        lines = [l.strip() for l in res.stderr.splitlines() if l.strip()]
+        return lines[-1][-200:] if lines else f"down вернул {res.returncode}"
+    return ""
 
 
 def git_unsaved(path):
@@ -170,13 +216,21 @@ def candidates():
 
 def sweep_stands(report):
     busy = busy_paths()
-    workdirs = running_workdirs()
-    removed, kept, freed = [], [], 0
+    found = containers()
+    removed, kept, stuck, freed = [], [], [], 0
     for path in candidates():
         if os.path.exists(os.path.join(path, KEEP_MARKER)):
             continue
-        if any(inside(p, path) for p in busy) or any(inside(w, path) for w in workdirs):
+        if any(inside(p, path) for p in busy):
             continue
+        # Свои — работающие контейнеры проектов, поднятых из копии: их
+        # проекты гасим. Любой другой, кто держит копию (подключил её томом
+        # из чужого проекта или без compose), — чужой: копию пропускаем.
+        live = touching(path, found)
+        own = [c for c in live if c["project"] and inside(c["workdir"], path)]
+        if len(own) < len(live):
+            continue
+        projects = sorted({c["project"] for c in own})
         if recently_touched(path):
             continue
         is_git = os.path.exists(os.path.join(path, ".git"))
@@ -184,12 +238,41 @@ def sweep_stands(report):
         if reason:
             kept.append(f"{path} ({reason})")
             continue
+        # `down` гасит проект по имени — все его контейнеры, откуда бы их ни
+        # подняли, остановленные тоже. А копия может носить имя живого
+        # стенда (часть служб контура поднимали из копии платформы): такой
+        # проект не гасим, копию оставляем.
+        shared = sorted({(c["project"], c["workdir"]) for c in found
+                         if c["project"] in projects and not inside(c["workdir"], path)})
+        if shared:
+            kept.append(f"{path} (" + "; ".join(
+                f"проект {p} поднят ещё и из {w or 'неизвестной папки'}" for p, w in shared) + ")")
+            continue
+        if projects and not DRY_RUN:
+            downed, failed = [], []
+            for project in projects:
+                error = compose_down(project)
+                if error:
+                    failed.append(f"проект {project}: {error}")
+                else:
+                    downed.append(project)
+            # Нулевой код выхода — ещё не погашенный стенд, а сносить копию
+            # из-под работающих контейнеров нельзя: смотрим заново.
+            found = containers()
+            if not failed and touching(path, found):
+                failed.append("после down остались контейнеры")
+            if failed:
+                stuck.append(f"{path} (" + "; ".join(failed)
+                             + (f"; погашены: {', '.join(downed)}" if downed else "") + ")")
+                continue
         common = ""
         if is_git and os.path.isfile(os.path.join(path, ".git")):
             res = sh("git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir", user=DEPLOY_USER)
             common = res.stdout.strip()
         size = du(path)
         if DRY_RUN:
+            for project in projects:
+                print(f"(dry-run) docker compose -p {project} down  # поднят из {path}")
             print(f"(dry-run) rm -rf {path}  # {gb(size)}")
         else:
             shutil.rmtree(path, ignore_errors=True)
@@ -197,10 +280,14 @@ def sweep_stands(report):
                 # Запись о worktree в основном репозитории — иначе git
                 # считал бы его живым и не дал бы взять ту же ветку.
                 sh("git", "--git-dir", common, "worktree", "prune", user=DEPLOY_USER)
-        removed.append(f"{path} {gb(size)}")
+        removed.append(f"{path} {gb(size)}" + (f" (погашены проекты: {', '.join(projects)})" if projects else ""))
         freed += size
     if removed:
         report.append(f"брошенные копии (не тронуты {IDLE_HOURS:.0f} ч, в git ничего не теряется), {gb(freed)}: " + ", ".join(removed))
+    # В журнал каждый раз, а не как оставленные ниже: `down` выполнялся, и
+    # стенд, который не гасится, — поломка, а не обычное состояние.
+    if stuck:
+        report.append("брошенные копии оставлены — их стенды не погасли: " + ", ".join(stuck))
     return bool(removed), kept
 
 
@@ -251,7 +338,7 @@ def main():
     # Оставленные копии называем, только когда есть о чём говорить и так:
     # иначе одна и та же строка ложилась бы в журнал каждый час.
     if kept and (swept or hard or DRY_RUN):
-        report.append("копии не тронуты давно, но в них несохранённая работа — оставлены: " + ", ".join(kept))
+        report.append("копии не тронуты давно, но убирать нельзя — оставлены: " + ", ".join(kept))
     if hard:
         report.append(f"диск занят на {before}% (порог {THRESHOLD}%) — жёсткий проход")
         report += call("vps-dev-docker-gc", "--hard")
