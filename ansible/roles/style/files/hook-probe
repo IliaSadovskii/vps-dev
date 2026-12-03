@@ -6,16 +6,18 @@
 
 Claude Code может поменять формат журнала или раскладку каталогов, а хуки
 ошибки глотают нарочно — тогда хук тихо перестаёт работать. Проба гоняет
-установленный хук на входе, собранном по самому свежему пригодному журналу
-субагента за неделю, и печатает одну строку:
-    ok: …      хук сработал как надо;
-    silent: …  журнал нашёлся, а хук не сработал;
+установленный хук на входе, собранном по свежим пригодным журналам субагентов
+за неделю (context-handoff — до трёх самых свежих, guard-decisions — по самому
+свежему), и печатает одну строку:
+    ok: …      хук сработал как надо (context-handoff — хотя бы на одном из трёх);
+    silent: …  журнал нашёлся, а хук не сработал (context-handoff — ни на одном);
     moved: …   журналы есть, а нужной раскладки нет;
     skip: …    проверить нечем (хука нет, субагентов за неделю не было).
 silent и moved валят выкатку в конце (post_tasks site.yml), skip — нет.
 Журналы только читаются; хук идёт с временным HOME, что нужно изменить —
 копируется во временный каталог. Вход, который Claude Code передаёт хуку,
 собран вручную и не проверяется. Только stdlib, запуск с -I -S.
+Примеры ответов context-handoff — scripts/test-hook-probe.sh.
 """
 import glob
 import json
@@ -28,6 +30,7 @@ import time
 
 WEEK = 7 * 86400
 TIMEOUT = 30
+TRIES = 3  # журналов на пробу context-handoff
 GRANT = "guard-decisions: tests/Arch"
 
 
@@ -65,36 +68,55 @@ def has_usage(path):
     return False
 
 
-def context_handoff(hook, home):
-    """С порогом 1 на журнале, где уже есть usage, хук обязан напомнить о передаче."""
-    journals = fresh(home + "/.claude/projects/*/*/subagents/agent-*.jsonl")
-    if not journals:
-        if fresh(home + "/.claude/projects/*/*.jsonl"):
-            return "moved: журналы сессий за неделю есть, а журналов <сессия>/subagents/agent-<id>.jsonl нет"
-        return "skip: за неделю не было ни сессий, ни субагентов"
-    unread = 0
-    for path in journals:
-        try:
-            if has_usage(path):
-                break
-        except OSError:
-            unread += 1
-    else:
-        if unread:
-            return f"skip: в прочитанных журналах нет usage, не прочитано: {unread}"
-        return "silent: ни в одном журнале субагента за неделю нет записей usage — хук не узнает размер контекста"
+def reminded(hook, path):
+    """Напомнил ли хук с порогом 1 о передаче по этому журналу; None — не ответил за TIMEOUT.
+    Временный HOME у каждого запуска свой."""
     session = os.path.dirname(os.path.dirname(path))
     hook_in = {"session_id": os.path.basename(session), "transcript_path": session + ".jsonl",
                "agent_id": os.path.basename(path)[6:-6], "agent_type": "general-purpose",
                "hook_event_name": "PostToolBatch", "tool_calls": []}
     with tempfile.TemporaryDirectory() as tmp:
         got = run(hook, ["1", "1"], hook_in, tmp)
-    if got is None:
+    return None if got is None else "additionalContext" in got[1]
+
+
+def context_handoff(hook, home):
+    """С порогом 1 на журнале, где уже есть usage, хук обязан напомнить о передаче.
+
+    Пробуем до TRIES самых свежих таких журналов и ждём напоминания хотя бы на
+    одном: слово usage бывает и в журнале, где записи assistant с usage ещё нет,
+    и один такой журнал — не смена формата.
+    """
+    journals = fresh(home + "/.claude/projects/*/*/subagents/agent-*.jsonl")
+    if not journals:
+        if fresh(home + "/.claude/projects/*/*.jsonl"):
+            return "moved: журналы сессий за неделю есть, а журналов <сессия>/subagents/agent-<id>.jsonl нет"
+        return "skip: за неделю не было ни сессий, ни субагентов"
+    tried, unread, timed_out = [], 0, False
+    for path in journals:
+        try:
+            if not has_usage(path):
+                continue
+        except OSError:
+            unread += 1
+            continue
+        tried.append(path)
+        got = reminded(hook, path)
+        if got:
+            return "ok: " + path
+        if got is None:
+            timed_out = True
+        if len(tried) == TRIES:
+            break
+    if not tried:
+        if unread:
+            return f"skip: в прочитанных журналах нет usage, не прочитано: {unread}"
+        return "silent: ни в одном журнале субагента за неделю нет записей usage — хук не узнает размер контекста"
+    if timed_out:
         return f"skip: хук не ответил за {TIMEOUT} с"
-    if "additionalContext" in got[1]:
-        return "ok: " + path
-    return ("silent: хук не нашёл размер контекста — формат журнала или раскладка <сессия>/subagents/"
-            "agent-<id>.jsonl поменялись, передачи по порогу не будет: " + path)
+    return (f"silent: хук не нашёл размер контекста ни в одном из свежих журналов (проверено: {len(tried)}) — "
+            "формат журнала или раскладка <сессия>/subagents/agent-<id>.jsonl поменялись, передачи по порогу "
+            "не будет: " + ", ".join(tried))
 
 
 def task_record(journal):
