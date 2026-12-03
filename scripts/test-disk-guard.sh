@@ -205,7 +205,7 @@ git -C "$work/origin" worktree add -q "$stands/pile/deep/wt" -b "wt-$n"
 idle "$stands/pile"
 guard
 downed ""; gone pile
-! git -C "$work/origin" worktree list | grep -qF "$stands/pile" || flunk "запись о вложенном worktree осталась"
+! grep -qF "$stands/pile" < <(git -C "$work/origin" worktree list) || flunk "запись о вложенном worktree осталась"
 
 start "каталог без git с незакоммиченным во вложенном репозитории не трогается и не гасится"
 plain pile
@@ -295,7 +295,7 @@ start "Docker не ответил — копии не разбираются в�
 copy a
 copy b
 container stand-b "$stands/b"
-broken=ps
+broken="ps"
 guard
 downed ""; stays a; stays b; says "Docker не ответил"; logged "Docker не ответил"
 

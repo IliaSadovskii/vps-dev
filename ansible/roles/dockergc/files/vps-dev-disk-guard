@@ -13,7 +13,9 @@
 #     /tmp, а после задачи забывают убрать. Копия считается брошенной,
 #     когда ВСЁ сразу:
 #       - ни один файл в ней не менялся IDLE_HOURS (node_modules и vendor
-#         не смотрим — они меняются от установки, а не от работы);
+#         не смотрим — они меняются от установки, а не от работы), и
+#         контейнеры её проектов запущены не позже: стенд, поднятый час
+#         назад из давно не правленной копии, — не брошенный;
 #       - в её корне нет пометки KEEP_MARKER (.stand-keep): её ставит тот,
 #         кто держит копию долго и намеренно, например полоса контура CRM,
 #         которая может стоять погашенной сутками;
@@ -25,6 +27,9 @@
 #         неотслеживаемых файлов, нет коммитов вне веток и удалённого
 #         репозитория, нет stash у самостоятельного клона. У worktree
 #         коммиты живут в основном репозитории и с копией не пропадают.
+#         Смотрим корень копии и вложенные репозитории (NESTED_DEPTH
+#         уровней вглубь, без node_modules и vendor, не по ссылкам): копия
+#         бывает каталогом без .git с несколькими worktree внутри.
 #     Свои работающие контейнеры копию НЕ спасают. Compose-проекты,
 #     поднятые из неё (`com.docker.compose.project.working_dir` внутри
 #     копии), сторож сначала гасит — `docker compose -p <проект> down`, без
@@ -33,10 +38,25 @@
 #     закончил сессию, не убрав, — и десять таких стендов CRM по 2–5 суток
 #     держали половину памяти машины. Кто держит стенд намеренно, ставит
 #     KEEP_MARKER.
-#     Копия остаётся и названа в журнале и в уведомлении, когда: в ней
-#     несохранённая работа (такую сторож не трогает никогда и её проекты не
-#     гасит); проект не погас; проект под тем же именем поднят ещё и из
-#     другой папки — `down` по имени снял бы и те контейнеры.
+#     Чьи контейнеры — решают пути, а ссылки в них развёрнуты: проект,
+#     поднятый через ссылку из копии на живую папку, копии не принадлежит.
+#     Два проекта сторож не гасит никогда, и копия тогда остаётся:
+#       - защищённый (DOCKERGC_PROTECTED_PROJECTS — список и сопоставление
+#         по имени проекта те же, что у vps-dev-docker-gc). Живой проект,
+#         пересозданный из копии целиком (compose-файл с зашитым `name:`),
+#         по меткам от забытого стенда не отличить;
+#       - поднятый под тем же именем ещё и из другой папки: `down` по имени
+#         снял бы и те контейнеры.
+#     Оставленная брошенная копия названа в журнале на каждом проходе, пока
+#     она есть: несохранённая работа (такую сторож не трогает никогда и её
+#     проекты не гасит), проект гасить нельзя, проект не погас, каталог не
+#     удалился. В уведомление эти строки попадают, только когда оно уходит
+#     и так, — при жёстком проходе (п. 2).
+#     Что запущено, сторож перечитывает перед действием над каждой копией:
+#     между началом прохода и `down` стенд могли поднять заново. Docker не
+#     ответил (`docker ps`, `docker inspect`) — копии в этот проход не
+#     разбираются вовсе: «не знаю» не значит «контейнеров нет», а снос копии
+#     из-под работающего стенда уборка довершила бы его контейнерами и томами.
 #     В /tmp смотрит лишь на каталоги верхнего уровня с .git: прочий мусор
 #     /tmp — забота systemd-tmpfiles.
 #     После сноса копий зовётся vps-dev-docker-gc: остановленные контейнеры
@@ -80,6 +100,15 @@ DEPLOY_UID = pwd.getpwnam(DEPLOY_USER).pw_uid
 SKIP_SCAN = ("node_modules", "vendor")
 KEEP_MARKER = ".stand-keep"
 DOWN_TIMEOUT = 300  # секунд на `docker compose down` одного проекта
+NESTED_DEPTH = 3  # на столько уровней вглубь копии ищем вложенные репозитории
+# Тот же список, что у vps-dev-docker-gc: служба передаёт его обоим.
+PROTECTED = {p for p in os.environ.get("DOCKERGC_PROTECTED_PROJECTS", "").replace(",", " ").split() if p}
+# .git копии могут писать контейнеры проекта (том .:/app), а git читает из
+# .git/config команды и сам их запускает. Отключаем то, что наши вызовы
+# исполнили бы: fsmonitor, хуки (post-index-change при обновлении индекса)
+# и саму запись индекса. Фильтры из .gitattributes так не закрываются —
+# остаток риска, принятый 26.10.2026.
+GIT = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
 
 
 def sh(*args, user=None):
@@ -129,22 +158,54 @@ def busy_paths():
     return paths
 
 
+def real(path):
+    """Путь с развёрнутыми ссылками: сравнивать можно только такие."""
+    return os.path.realpath(path) if path else ""
+
+
+def started_at(state):
+    """Когда запущен контейнер, секунды эпохи. Docker пишет UTC с
+    наносекундами; чего не разобрали — считаем запущенным только что."""
+    try:
+        stamp = datetime.strptime((state.get("StartedAt") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return time.time()
+    return stamp.replace(tzinfo=timezone.utc).timestamp()
+
+
 def containers():
-    """Все контейнеры машины: работает ли, compose-проект, его рабочий
-    каталог, каталоги, подключённые томом."""
-    ids = sh("docker", "ps", "-aq").stdout.split()
-    if not ids:
-        return []
-    found = []
-    for c in json.loads(sh("docker", "inspect", *ids).stdout or "[]"):
-        labels = (c.get("Config") or {}).get("Labels") or {}
-        found.append({
-            "running": bool((c.get("State") or {}).get("Running")),
-            "project": labels.get("com.docker.compose.project") or "",
-            "workdir": labels.get("com.docker.compose.project.working_dir") or "",
-            "binds": [m.get("Source") or "" for m in c.get("Mounts") or [] if m.get("Type") == "bind"],
-        })
-    return found
+    """Все контейнеры машины: работает ли и с каких пор, compose-проект,
+    его рабочий каталог, каталоги, подключённые томом. None — Docker не
+    ответил: это не «контейнеров нет», и решать по такому ответу нельзя."""
+    # Второй заход — контейнер мог исчезнуть между ps и inspect, и тогда
+    # inspect честно падает.
+    for _ in range(2):
+        ps = sh("docker", "ps", "-aq")
+        if ps.returncode:
+            continue
+        ids = ps.stdout.split()
+        if not ids:
+            return []
+        res = sh("docker", "inspect", *ids)
+        try:
+            data = json.loads(res.stdout) if res.returncode == 0 else None
+        except ValueError:
+            data = None
+        if not isinstance(data, list):
+            continue
+        found = []
+        for c in data:
+            labels = (c.get("Config") or {}).get("Labels") or {}
+            state = c.get("State") or {}
+            found.append({
+                "running": bool(state.get("Running")),
+                "started": started_at(state),
+                "project": labels.get("com.docker.compose.project") or "",
+                "workdir": real(labels.get("com.docker.compose.project.working_dir")),
+                "binds": [real(m.get("Source")) for m in c.get("Mounts") or [] if m.get("Type") == "bind"],
+            })
+        return found
+    return None
 
 
 def inside(child, parent):
@@ -152,9 +213,44 @@ def inside(child, parent):
 
 
 def touching(path, found):
-    """Работающие контейнеры, поднятые из копии или подключающие её томом."""
+    """Работающие контейнеры, поднятые из копии или подключающие её томом.
+    Путь копии — с развёрнутыми ссылками, как пути контейнеров."""
     return [c for c in found if c["running"]
             and (inside(c["workdir"], path) or any(inside(b, path) for b in c["binds"]))]
+
+
+def obstacle(path, found, busy):
+    """Что сейчас мешает убрать копию: (не трогать, причина, свои проекты).
+    Без причины копию пропускаем молча — она в работе; с причиной —
+    называем в отчёте: она брошена, но убрать её нельзя."""
+    here = real(path)
+    if os.path.exists(os.path.join(path, KEEP_MARKER)):
+        return True, "", []
+    if any(inside(p, here) for p in busy):
+        return True, "", []
+    # Свои — работающие контейнеры проектов, поднятых из копии: их проекты
+    # гасим. Любой другой, кто держит копию (подключил её томом из чужого
+    # проекта или без compose), — чужой: копию пропускаем.
+    live = touching(here, found)
+    own = [c for c in live if c["project"] and inside(c["workdir"], here)]
+    if len(own) < len(live):
+        return True, "", []
+    # Запуск стенда — такая же работа с копией, как правка файла.
+    if any(time.time() - c["started"] < IDLE_HOURS * 3600 for c in own):
+        return True, "", []
+    projects = sorted({c["project"] for c in own})
+    reasons = [f"проект {p} защищён от уборки (DOCKERGC_PROTECTED_PROJECTS) — не гасим"
+               for p in projects if p in PROTECTED]
+    # `down` гасит проект по имени — все его контейнеры, откуда бы их ни
+    # подняли, остановленные тоже. А копия может носить имя живого стенда
+    # (часть служб контура поднимали из копии платформы): такой проект не
+    # гасим, копию оставляем.
+    shared = sorted({(c["project"], c["workdir"]) for c in found
+                     if c["project"] in projects and not inside(c["workdir"], here)})
+    reasons += [f"проект {p} поднят ещё и из {w or 'неизвестной папки'}" for p, w in shared]
+    if reasons:
+        return True, "; ".join(reasons), []
+    return False, "", projects
 
 
 def compose_down(project):
@@ -175,14 +271,8 @@ def compose_down(project):
 
 
 def git_unsaved(path):
-    """Почему копию нельзя сносить (пустая строка — можно)."""
-    # .git копии могут писать контейнеры проекта (том .:/app), а git читает
-    # из .git/config команды и сам их запускает. Отключаем то, что status и
-    # остальные вызовы ниже исполнили бы: fsmonitor, хуки (post-index-change
-    # при обновлении индекса) и саму запись индекса. Фильтры из .gitattributes
-    # так не закрываются — остаток риска, принятый 26.10.2026.
-    git = lambda *a: sh("git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                        "-c", "core.hooksPath=/dev/null", "-C", path, *a, user=DEPLOY_USER)
+    """Почему репозиторий нельзя сносить (пустая строка — можно)."""
+    git = lambda *a: sh(*GIT, "-C", path, *a, user=DEPLOY_USER)
     status = git("status", "--porcelain")
     if status.returncode != 0:
         return "git не читается"
@@ -196,6 +286,52 @@ def git_unsaved(path):
         if git("stash", "list").stdout.strip():
             return "есть stash"
     return ""
+
+
+def repos(path):
+    """Репозитории git в копии: её корень и вложенные, не глубже
+    NESTED_DEPTH. В найденный заходим тоже: вложенный клон в игнорируемой
+    папке его `git status` не покажет."""
+    found = []
+
+    def walk(folder, depth):
+        if os.path.lexists(os.path.join(folder, ".git")):
+            found.append(folder)
+        if depth >= NESTED_DEPTH:
+            return
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name != ".git" and entry.name not in SKIP_SCAN and entry.is_dir(follow_symlinks=False):
+                walk(entry.path, depth + 1)
+
+    walk(path, 0)
+    return found
+
+
+def unsaved_work(path, nested):
+    """Что потерялось бы в git со сносом копии (пустая строка — ничего)."""
+    reasons = []
+    for repo in nested:
+        reason = git_unsaved(repo)
+        if reason:
+            reasons.append(reason if repo == path else f"{os.path.relpath(repo, path)}: {reason}")
+    return "; ".join(reasons)
+
+
+def worktree_homes(path, nested):
+    """Основные репозитории тех worktree, что лежат в копии."""
+    homes = set()
+    for repo in nested:
+        if os.path.isfile(os.path.join(repo, ".git")):
+            res = sh(*GIT, "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir", user=DEPLOY_USER)
+            home = res.stdout.strip()
+            # Основной репозиторий внутри копии (подмодуль) уйдёт вместе с ней.
+            if home and not inside(real(home), real(path)):
+                homes.add(home)
+    return sorted(homes)
 
 
 def candidates():
@@ -215,40 +351,45 @@ def candidates():
 
 
 def sweep_stands(report):
-    busy = busy_paths()
-    found = containers()
+    """Погасить и снести брошенные копии. Отвечает, снесено ли что-нибудь."""
+    busy, found = busy_paths(), containers()
+    if found is None:
+        report.append("Docker не ответил — копии стендов в этот проход не разбирались: "
+                      "не зная, что запущено, нельзя ни гасить, ни сносить")
+        return False
     removed, kept, stuck, freed = [], [], [], 0
+    lost = False
     for path in candidates():
-        if os.path.exists(os.path.join(path, KEEP_MARKER)):
+        # Первый взгляд — по снимку с начала прохода: отсеять то, что в
+        # работе или убирать нельзя, не тратя на каждую копию find и git.
+        skip, why, _ = obstacle(path, found, busy)
+        if skip and not why:
             continue
-        if any(inside(p, path) for p in busy):
-            continue
-        # Свои — работающие контейнеры проектов, поднятых из копии: их
-        # проекты гасим. Любой другой, кто держит копию (подключил её томом
-        # из чужого проекта или без compose), — чужой: копию пропускаем.
-        live = touching(path, found)
-        own = [c for c in live if c["project"] and inside(c["workdir"], path)]
-        if len(own) < len(live):
-            continue
-        projects = sorted({c["project"] for c in own})
         if recently_touched(path):
             continue
-        is_git = os.path.exists(os.path.join(path, ".git"))
-        reason = git_unsaved(path) if is_git else ""
-        if reason:
-            kept.append(f"{path} ({reason})")
+        nested = repos(path)
+        unsaved = unsaved_work(path, nested)
+        if unsaved or why:
+            kept.append(f"{path} ({unsaved or why})")
             continue
-        # `down` гасит проект по имени — все его контейнеры, откуда бы их ни
-        # подняли, остановленные тоже. А копия может носить имя живого
-        # стенда (часть служб контура поднимали из копии платформы): такой
-        # проект не гасим, копию оставляем.
-        shared = sorted({(c["project"], c["workdir"]) for c in found
-                         if c["project"] in projects and not inside(c["workdir"], path)})
-        if shared:
-            kept.append(f"{path} (" + "; ".join(
-                f"проект {p} поднят ещё и из {w or 'неизвестной папки'}" for p, w in shared) + ")")
+        homes = worktree_homes(path, nested)
+        size = du(path)
+        # Решение — по свежему: пока шли find, git и du, в копию мог встать
+        # процесс, а стенд из неё могли поднять заново.
+        busy, found = busy_paths(), containers()
+        if found is None:
+            lost = True
+            break
+        skip, why, projects = obstacle(path, found, busy)
+        if skip:
+            if why:
+                kept.append(f"{path} ({why})")
             continue
-        if projects and not DRY_RUN:
+        if DRY_RUN:
+            for project in projects:
+                print(f"(dry-run) docker compose -p {project} down  # поднят из {path}")
+            print(f"(dry-run) rm -rf {path}  # {gb(size)}")
+        else:
             downed, failed = [], []
             for project in projects:
                 error = compose_down(project)
@@ -256,39 +397,47 @@ def sweep_stands(report):
                     failed.append(f"проект {project}: {error}")
                 else:
                     downed.append(project)
-            # Нулевой код выхода — ещё не погашенный стенд, а сносить копию
-            # из-под работающих контейнеров нельзя: смотрим заново.
-            found = containers()
-            if not failed and touching(path, found):
-                failed.append("после down остались контейнеры")
+            if projects:
+                # Нулевой код выхода — ещё не погашенный стенд, а сносить
+                # копию из-под работающих контейнеров нельзя: смотрим заново,
+                # и «Docker не ответил» здесь значит «не погасло».
+                busy, found = busy_paths(), containers()
+                if found is None:
+                    lost = True
+                    failed.append("после down Docker не ответил")
+                elif not failed and touching(real(path), found):
+                    failed.append("после down остались контейнеры")
+                elif not failed and any(inside(p, real(path)) for p in busy):
+                    failed.append("после down в копии появился процесс")
+            if not failed:
+                shutil.rmtree(path, ignore_errors=True)
+                if os.path.lexists(path):
+                    failed.append("каталог не удалился")
             if failed:
                 stuck.append(f"{path} (" + "; ".join(failed)
                              + (f"; погашены: {', '.join(downed)}" if downed else "") + ")")
+                if lost:
+                    break
                 continue
-        common = ""
-        if is_git and os.path.isfile(os.path.join(path, ".git")):
-            res = sh("git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir", user=DEPLOY_USER)
-            common = res.stdout.strip()
-        size = du(path)
-        if DRY_RUN:
-            for project in projects:
-                print(f"(dry-run) docker compose -p {project} down  # поднят из {path}")
-            print(f"(dry-run) rm -rf {path}  # {gb(size)}")
-        else:
-            shutil.rmtree(path, ignore_errors=True)
-            if common:
+            for home in homes:
                 # Запись о worktree в основном репозитории — иначе git
                 # считал бы его живым и не дал бы взять ту же ветку.
-                sh("git", "--git-dir", common, "worktree", "prune", user=DEPLOY_USER)
+                if os.path.isdir(home):
+                    sh(*GIT, "--git-dir", home, "worktree", "prune", user=DEPLOY_USER)
         removed.append(f"{path} {gb(size)}" + (f" (погашены проекты: {', '.join(projects)})" if projects else ""))
         freed += size
+    # Всё ниже — в журнал на каждом проходе, где оно есть: и погашенное, и
+    # оставленное. Строка об оставленной копии повторяется каждый час, пока
+    # копия лежит, — так её видно в журнале и без снесённых рядом.
     if removed:
         report.append(f"брошенные копии (не тронуты {IDLE_HOURS:.0f} ч, в git ничего не теряется), {gb(freed)}: " + ", ".join(removed))
-    # В журнал каждый раз, а не как оставленные ниже: `down` выполнялся, и
-    # стенд, который не гасится, — поломка, а не обычное состояние.
     if stuck:
-        report.append("брошенные копии оставлены — их стенды не погасли: " + ", ".join(stuck))
-    return bool(removed), kept
+        report.append("брошенные копии не убраны: " + ", ".join(stuck))
+    if kept:
+        report.append("копии не тронуты давно, но убирать нельзя — оставлены: " + ", ".join(kept))
+    if lost:
+        report.append("Docker перестал отвечать — разбор копий стендов прерван")
+    return bool(removed)
 
 
 def call(script, *args):
@@ -330,15 +479,10 @@ def main():
     state = load_state()
     before, free_before = usage()
 
-    swept, kept = sweep_stands(report)
-    if swept:
+    if sweep_stands(report):
         report += call("vps-dev-docker-gc")
 
     hard = before >= THRESHOLD
-    # Оставленные копии называем, только когда есть о чём говорить и так:
-    # иначе одна и та же строка ложилась бы в журнал каждый час.
-    if kept and (swept or hard or DRY_RUN):
-        report.append("копии не тронуты давно, но убирать нельзя — оставлены: " + ", ".join(kept))
     if hard:
         report.append(f"диск занят на {before}% (порог {THRESHOLD}%) — жёсткий проход")
         report += call("vps-dev-docker-gc", "--hard")
@@ -367,7 +511,7 @@ def main():
     with open(STATE_FILE + ".new", "w", encoding="utf-8") as f:
         json.dump(state, f)
     os.replace(STATE_FILE + ".new", STATE_FILE)
-    # Тихий час (ничего не снесено, ниже порога) в журнал не пишется: иначе
+    # Тихий час (сообщить нечего, диск ниже порога) в журнал не пишется: иначе
     # 24 пустые строки в день заглушили бы те, ради которых журнал ведётся.
     if report:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
