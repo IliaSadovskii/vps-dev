@@ -13,7 +13,7 @@ Claude Code может поменять формат журнала или ра�
                не сработал на более свежих — их число в той же строке);
     silent: …  журнал нашёлся, а хук не сработал (context-handoff — ни на одном
                из трёх и хотя бы на одном ответил и промолчал);
-    moved: …   журналы есть, а нужной раскладки нет (только guard-decisions);
+    moved: …   журналы есть, а нужной раскладки нет;
     skip: …    проверить нечем (хука нет, субагентов за неделю не было, хук ни
                разу не ответил за отведённое время).
 silent и moved валят выкатку в конце (post_tasks site.yml), skip — нет.
@@ -94,6 +94,9 @@ def context_handoff(hook, home):
     journals = fresh(home + "/.claude/projects/*/*/subagents/agent-*.jsonl")
     if not journals:
         # Сессии без субагентов за неделю — обычное дело, а не смена раскладки.
+        # Смена — когда субагенты были (meta за неделю есть), а журналов рядом нет.
+        if fresh(home + "/.claude/projects/*/*/subagents/agent-*.meta.json"):
+            return "moved: agent-<id>.meta.json субагентов за неделю есть, а журналов agent-<id>.jsonl рядом нет"
         return "skip: за неделю не было субагентов"
     failed, hung, unread = [], 0, 0  # failed — журналы, где хук не сработал; из них hung — не ответил
     for path in journals:

@@ -153,10 +153,17 @@ journal old $(( 8 * 24 * 60 )) "$good"
 printf '%s\n' "$good" > "$tmp/old/.claude/projects/-proj/s1.jsonl"
 check old skip "" "за неделю не было субагентов"
 
-# Сессии за неделю есть, журналов субагентов нет вовсе — тоже проверить нечем
-mkdir -p "$tmp/nosub/.claude/projects/-proj"
+# Сессии за неделю есть, а у субагентов нет ни meta, ни журналов — тоже
+# проверить нечем
+mkdir -p "$tmp/nosub/.claude/projects/-proj/s1/subagents"
 printf '%s\n' "$good" > "$tmp/nosub/.claude/projects/-proj/s1.jsonl"
 check nosub skip "" "за неделю не было субагентов"
+
+# Meta субагента за неделю есть, а журналов рядом нет — раскладка поменялась
+mkdir -p "$tmp/moved/.claude/projects/-proj/s1/subagents"
+printf '{"spawnDepth":1}\n' > "$tmp/moved/.claude/projects/-proj/s1/subagents/agent-a1.meta.json"
+aged "$tmp/moved/.claude/projects/-proj/s1/subagents/agent-a1.meta.json" 1
+check moved moved "agent-<id>.meta.json" "журналов agent-<id>.jsonl рядом нет"
 
 # Журнал не открыть: один такой — проверить нечем; рядом без usage — тоже;
 # рядом годный — хук жив; рядом неудачный — сигнал
