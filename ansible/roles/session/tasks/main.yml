@@ -52,7 +52,10 @@
       # Paseo и Claude Code (Paseo — только если хоть один его скилл уже
       # стоит). Свои не копируем — ниже они станут ссылками. Прежнюю цель
       # только читаем. От root: cp -a сохраняет владельцев, папке владельца
-      # ставит следующая задача.
+      # ставит следующая задача. Скиллов Paseo в прежней цели нет (рабочую
+      # копию уже подтянули на main, где их сняли с учёта) — берём их из
+      # пакета Paseo, откуда их ставит он сам: иначе он не поставит их и при
+      # старте, раз ни одного нет. Команды установки у CLI Paseo нет.
       ansible.builtin.command:
         argv: "{{ ['sh', '-c', session_move, 'sh', session_home ~ '/' ~ item.item.path] + session_names }}"
       vars:
@@ -71,13 +74,36 @@
               cp -a "$entry" "$tmp/"
             done
           fi
+          found=""
+          for entry in "$tmp"/paseo*; do [ -e "$entry" ] && found=1; done
+          if [ -z "$found" ]; then
+            for entry in "$PASEO_BUNDLE"/paseo*; do
+              [ -d "$entry" ] || continue
+              cp -R "$entry" "$tmp/"
+              chown -R "$OWNER:$OWNER" "$tmp/$(basename "$entry")"
+              found=1
+            done
+            [ -n "$found" ] || echo "скиллов Paseo нет ни в прежней папке, ни в пакете Paseo"
+          fi
           rm "$dest"
           mv "$tmp" "$dest"
+      environment:
+        PASEO_BUNDLE: "{{ session_paseo_bundle }}"
+        OWNER: "{{ session_user }}"
       loop: "{{ session_present.results }}"
       loop_control:
         label: "{{ item.item.name }}"
       when: item.stat.islnk | default(false)
+      register: session_moved
       changed_when: true
+
+    - name: Сказать, если скиллы Paseo поставить не удалось
+      ansible.builtin.debug:
+        msg: >-
+          Скиллов Paseo нет ни в прежней папке скиллов, ни в пакете Paseo
+          ({{ session_paseo_bundle }}) — переустанови скиллы в настройках Paseo.
+      when: session_moved.results | default([]) | selectattr('stdout', 'defined')
+            | selectattr('stdout', 'search', 'скиллов Paseo нет') | list | length > 0
 
     - name: Папки скиллов  # noqa: risky-file-permissions
       # Права не задаём: у существующей папки они свои.
