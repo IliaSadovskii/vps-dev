@@ -41,6 +41,22 @@ task="$tmp/zadacha"
 mkdir -p "$task"
 printf 'name: zadacha\nservices: {}\n' > "$task/compose.yaml"
 
+# Реестр портов (как /var/lib/vps-dev/ports): блок платформы с портами
+# базы контура и платформы, блок CRM — чужой для списка стендов.
+ports="$tmp/ports"
+mkdir -p "$ports"
+cat > "$ports/listate-platform.env" <<'EOF'
+BASE_PORT=8100
+APP_PORT=8100   # Платформа: консоль
+FORWARD_DB_PORT=8105
+CONTOUR_DB_PORT=8106   # Контур: база CRM (DbGate)
+EOF
+cat > "$ports/listate-crm.env" <<'EOF'
+BASE_PORT=8090
+FORWARD_DB_PORT=8095     # PostgreSQL
+EOF
+ports_dir=$ports
+
 bad=0
 count=0
 
@@ -49,7 +65,7 @@ check() {
     local want=$1 cwd=$2 cmd=$3 list=${4:-$conf} got=0 out
     count=$((count + 1))
     out=$(jq -n --arg cwd "$cwd" --arg cmd "$cmd" '{cwd: $cwd, tool_input: {command: $cmd}}' \
-        | GUARD_DESTRUCTIVE_DB_CONF="$list" "$guard" 2>&1 >/dev/null) || got=$?
+        | GUARD_DESTRUCTIVE_DB_CONF="$list" GUARD_DESTRUCTIVE_DB_PORTS="$ports_dir" "$guard" 2>&1 >/dev/null) || got=$?
     if [ "$got" != "$want" ]; then
         echo "  ✖ ждали $want, вышло $got: ($cwd) $cmd"
         bad=1
@@ -63,7 +79,7 @@ raw() {
     local want=$1 got=0 out
     count=$((count + 1))
     out=$(printf '%s' "$2" \
-        | PATH="${PATH_FOR_GUARD:-$PATH}" GUARD_DESTRUCTIVE_DB_CONF="$conf" "$guard" 2>&1 >/dev/null) || got=$?
+        | PATH="${PATH_FOR_GUARD:-$PATH}" GUARD_DESTRUCTIVE_DB_CONF="$conf" GUARD_DESTRUCTIVE_DB_PORTS="$ports_dir" "$guard" 2>&1 >/dev/null) || got=$?
     if [ "$got" != "$want" ]; then
         echo "  ✖ ждали $want, вышло $got: вход «$2»"
         bad=1
@@ -127,9 +143,9 @@ dropdb other"
 check 0 "$crm" "docker exec mz-pg psql -c 'drop database x'"
 check 0 "$crm" "cd ../realest && docker compose exec db dropdb x"
 check 0 "/projects/realest" "docker compose exec postgres dropdb listate_test"
-# Адрес этой же машины — не «другая машина»; порт базы на хосте сторож не
-# разбирает (см. шапку сторожа)
-check 0 "$crm" "dropdb -h 127.0.0.1 -p 8106 -U postgres listate_test"
+# Адрес этой же машины — не «другая машина»; порт на хосте — чужой для
+# списка стендов (порт защищённого стенда — ниже, в «Порт стенда на хосте»)
+check 0 "$crm" "dropdb -h 127.0.0.1 -p 8095 -U postgres listate_test"
 check 0 "$crm" "PGHOST=localhost psql -c 'drop database listate_test'"
 check 0 "$crm" "PGHOST=/var/run/postgresql psql -c 'drop database listate_test'"
 check 0 "$crm" "psql postgres://u@127.0.0.1:5432/d -c 'drop database listate_test'"
@@ -390,6 +406,32 @@ check 2 "$other" "ssh -t prod 'cd /srv/app && docker compose down -v'"
 check 2 "$other" "ssh prod php artisan migrate:fresh --force"
 # И с пустым списком стендов: он про эту машину
 check 2 "$crm" "ssh prod docker exec listate-postgres-1 dropdb listate_test" "$tmp/empty.conf"
+
+# ═══ Порт стенда на хосте ══════════════════════════════════════════════════
+
+# Порт, опубликованный защищённым стендом (реестр ports), на адресе этой
+# машины — его база, как бы команда до неё ни добралась
+check 2 "$other" "docker run --rm --network host postgres:17 psql -h 127.0.0.1 -p 8106 -U postgres -c \"DROP DATABASE server\""
+says "порт"
+check 2 "$crm" "psql -h localhost -p 8105 -c 'drop database listate_test'"
+check 2 "$crm" "PGHOST=127.0.0.1 PGPORT=8106 psql -c 'drop database listate_test'"
+check 2 "$crm" "psql postgres://u@127.0.0.1:8106/d -c 'truncate users'"
+check 2 "$other" "docker run --rm postgres:17 psql -h host.docker.internal -p 8106 -c 'drop database listate_test'"
+check 2 "$crm" "dropdb --port=8105 listate_test"
+check 2 "$crm" "pg_restore --clean -h ::1 -p8106 -d server /tmp/dump"
+# Чужой порт — не стенд из списка
+check 0 "$crm" "psql -h localhost -p 8095 -c 'drop database listate_test'"
+check 0 "$other" "docker run --rm --network host postgres:17 psql -h 127.0.0.1 -p 8095 -c 'drop database listate_test'"
+check 0 "$other" "docker run --rm postgres:17 psql -h host.docker.internal -p 8095 -c 'drop database listate_test'"
+check 0 "$crm" "psql -h 127.0.0.1 -p 5432 -c 'drop database listate_test'"
+# Служба compose-сети стенда задачи с портом — не порт хоста
+check 0 "$stand" "docker compose exec app psql -h postgres -p 5432 -c 'DROP DATABASE listate_test_1'"
+# Реестр не читается — цель не видна; без адреса и порта реестр не нужен
+ports_dir="$tmp/no-ports"
+check 2 "$crm" "psql -h 127.0.0.1 -p 8095 -c 'drop database listate_test'"
+says "реестр"
+check 0 "$crm" "docker compose exec postgres dropdb listate_test"
+ports_dir=$ports
 
 # ═══ Список стендов ════════════════════════════════════════════════════════
 
