@@ -139,6 +139,14 @@ check 0 "$crm" "psql 'postgres://u@[::1]:5432/d' -c 'drop database listate_test'
 check 0 "$other" "docker --context default volume rm zadacha_data"
 check 0 "$other" "docker -H unix:///var/run/docker.sock volume rm zadacha_data"
 check 0 "$crm" "ssh prod uptime"
+# Имя машины без точки — своя: служба compose-сети стенда (postgres,
+# crm-postgres, db), а не другая машина; localhost и *.localhost — тоже свои
+check 0 "$stand" "docker compose exec app psql -h postgres -c 'DROP DATABASE listate_test_1'"
+check 0 "$stand" "docker compose exec -e PGHOST=postgres app psql -c 'DROP DATABASE listate_test_1'"
+check 0 "$stand" "docker compose exec app dropdb -h crm-postgres listate_test_1"
+check 0 "$stand" "docker compose exec app psql postgres://u@db:5432/d -c 'drop database listate_test_1'"
+check 0 "$stand" "docker compose exec app psql --host db -c 'truncate users'"
+check 0 "$crm" "psql -h db.localhost -c 'drop database listate_test'"
 
 # artisan и make — прежде «запрещено»
 check 0 "$crm" "php artisan migrate:fresh"
@@ -362,7 +370,7 @@ check 2 "$crm" "DOCKER_HOST=ssh://x docker exec listate-postgres-1 dropdb listat
 says "друг"
 check 2 "$crm" "PGHOST=10.0.0.1 psql -c 'drop database listate_test'"
 says "друг"
-check 2 "$crm" "psql postgres://u@h/d -c 'drop database listate_test'"
+check 2 "$crm" "psql postgres://u@db.example.com/d -c 'drop database listate_test'"
 says "друг"
 check 2 "$crm" "psql 'postgresql://u:secret@db.example.com:5432/d?sslmode=require' -c 'truncate users'"
 check 2 "$other" "docker -H ssh://prod volume rm zadacha_data"
@@ -371,6 +379,12 @@ check 2 "$crm" "psql 'postgres://u@[2001:db8::1]:5432/d' -c 'drop database lista
 check 2 "$other" "docker --host=tcp://10.0.0.1:2375 compose -p zadacha down -v"
 check 2 "$other" "docker --context prod compose -p zadacha down -v"
 check 2 "$crm" "dropdb -h db.example.com -U postgres listate_test"
+check 2 "$crm" "PGHOST=db.internal psql -c 'drop database listate_test'"
+check 2 "$stand" "docker compose exec app psql -h 192.168.1.5 -c 'DROP DATABASE listate_test_1'"
+# Имя без точки у адреса docker — по-прежнему другая машина: демон docker
+# на имени из tailnet или ~/.ssh/config — не этот
+check 2 "$other" "docker -H tcp://builder:2375 volume rm zadacha_data"
+check 2 "$other" "DOCKER_HOST=ssh://builder docker volume rm zadacha_data"
 check 2 "$crm" "psql --host 10.0.0.1 -c 'drop database listate_test'"
 check 2 "$other" "ssh -t prod 'cd /srv/app && docker compose down -v'"
 check 2 "$other" "ssh prod php artisan migrate:fresh --force"
