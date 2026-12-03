@@ -107,6 +107,8 @@ style_machine_dir: "{{ style_state_dir }}/machine"
 # исполнителю и ревьюеру они не нужны, а промпт читает каждый. Ссылка на
 # него — по признаку «ведёшь со мной работу, которая что-то меняет», а не
 # «нужно ревью»: решать, нужно ли ревью, агент должен уже с этим файлом.
+# executor.md — правила исполнителя (те же, что в профиле Paseo
+# «Исполнитель») для исполнителя, запущенного без профиля.
 # review.md — задание ревьюеру (четыре поля); сами правила ревьюера — в
 # профиле Paseo «Ревьюер» и в типе субагента reviewer (~/.claude/agents),
 # оба из part-reviewer.md.j2. Файлом, а не скиллом: приезжает вместе с промптом и читается любым
@@ -146,10 +148,10 @@ style_paseo_mode: bypassPermissions
 
 # Свои провайдеры Paseo — тот же Claude с добавкой, которой у профиля нет.
 # Исполнителю — переменная окружения: признак для хука context-handoff
-# (имя и значение зашиты в хуке, ROLE_ENV). Ревьюеру — запрет инструментов
-# правки (disallowedTools Claude Code); Bash остаётся — он нужен ревьюеру
-# для git diff, запросов к стенду и чтения, так что запрет — от ошибки, а
-# не от умысла.
+# (имя и значение зашиты в хуке, ROLE_ENV). Ревьюеру и исследователю —
+# запрет инструментов правки (disallowedTools Claude Code); Bash остаётся —
+# он нужен для git diff, запросов к стенду и чтения, так что запрет — от
+# ошибки, а не от умысла.
 style_paseo_providers:
   claude-executor:
     extends: claude
@@ -157,9 +159,9 @@ style_paseo_providers:
     description: Claude Code с признаком исполнителя для хука context-handoff
     env:
       VPS_DEV_AGENT_ROLE: executor
-  claude-reviewer:
+  claude-readonly:
     extends: claude
-    label: Claude — ревьюер
+    label: Claude — без правки
     description: Claude Code без инструментов правки (Edit, Write, NotebookEdit)
     disallowedTools: [Edit, Write, NotebookEdit]
 
@@ -173,14 +175,14 @@ style_paseo_profiles:
       Запускай в своём worktree (create_workspace).
   - id: vps-dev-reviewer
     name: Ревьюер
-    provider: claude-reviewer
+    provider: claude-readonly
     prompt: part-reviewer.md.j2
     notes: >-
       Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,
       решения, объём (дифф), стенд.
   - id: vps-dev-researcher
     name: Исследователь
-    provider: claude
+    provider: claude-readonly
     prompt: part-researcher.md.j2
     notes: >-
       Варианты решения, которое дорого переделать, — с ценой, источниками
