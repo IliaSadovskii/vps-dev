@@ -155,7 +155,29 @@
     mode: '0755'
   register: style_context_handoff_file
 
-- name: Сторож команд, стирающих базу (guard-destructive-db)
+- name: Каталог настроек vps-dev
+  ansible.builtin.file:
+    path: /etc/vps-dev
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Защищённые стенды для сторожа guard-destructive-db
+  # Раньше скрипта: без списка сторож закрывает всё стирающее. Владелец —
+  # root: агент список не правит. Путь зашит в скрипте.
+  ansible.builtin.copy:
+    dest: /etc/vps-dev/guard-destructive-db.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Пишет выкатка: style_guard_protected_stands роли style.
+      # Строка — compose-проект, пробел, название стенда.
+      {% for stand in style_guard_protected_stands %}{% for project in stand.projects %}{{ project }} {{ stand.label }}
+      {% endfor %}{% endfor %}
+
+- name: Сторож данных защищённых стендов (guard-destructive-db)
   ansible.builtin.copy:
     src: guard-destructive-db
     dest: "{{ style_install_dir }}/guard-destructive-db"
