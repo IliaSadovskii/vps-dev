@@ -151,8 +151,10 @@ style_paseo_mode: bypassPermissions
 # ролей «только чтение» (ниже). Провайдера здесь нет — его профили без модели
 # и режима (умолчания провайдера) и без запрета правки. Claude — модель и
 # режим как у мастера; модель сменилась — правь здесь. Codex — full-access:
-# без вопросов о разрешениях, как bypassPermissions у Claude; ревьюеру его
-# песочницу делает «только чтение» провайдер codex-readonly.
+# без вопросов о разрешениях, как bypassPermissions у Claude; ревьюеру и
+# исследователю Codex права те же, «код не меняешь» — правило в промпте роли:
+# песочница read-only закрыла бы им и разрешённые тесты, gh и запросы к
+# рабочему месту, а Bash у ревьюера Claude открыт.
 style_paseo_provider_settings:
   claude:
     model: "{{ style_paseo_model }}"
@@ -160,31 +162,24 @@ style_paseo_provider_settings:
     readonly: claude-readonly
   codex:
     modeId: full-access
-    readonly: codex-readonly
 
 # Свои провайдеры Paseo — тот же CLI с добавкой, которой у профиля нет:
 # ревьюеру и исследователю — запрет правки средствами самого провайдера.
-# Claude — disallowedTools (Bash остаётся — он нужен для git diff, запросов к
-# рабочему месту и чтения, так что запрет — от ошибки, а не от умысла).
-# Codex — песочница read-only (options.sandbox_mode, схема провайдера Paseo
-# 0.18.2: она сильнее песочницы режима).
+# Есть только у Claude — disallowedTools (Bash остаётся — он нужен для
+# git diff, тестов, запросов к рабочему месту и чтения, так что запрет — от
+# ошибки, а не от умысла).
 style_paseo_providers:
   claude-readonly:
     extends: claude
     label: Claude — без правки
     description: Claude Code без инструментов правки (Edit, Write, NotebookEdit)
     disallowedTools: [Edit, Write, NotebookEdit]
-  codex-readonly:
-    extends: codex
-    label: Codex — без правки
-    description: Codex в песочнице только для чтения
-    options:
-      sandbox_mode: read-only
 
 # Прежние свои провайдеры — выкатка убирает их из config.json. claude-executor
 # давал исполнителю переменную для хука context-handoff; теперь исполнителя
 # Paseo узнаёт наблюдатель по метке, которую ставит мастер, у любого провайдера.
-style_paseo_providers_retired: [claude-executor]
+# codex-readonly держал ревьюера Codex в песочнице read-only — снят (выше).
+style_paseo_providers_retired: [claude-executor, codex-readonly]
 
 # Роли. id профиля — vps-dev-<роль> у Claude (как было) и
 # vps-dev-<роль>-<провайдер> у остальных; readonly — роли нужен запрет правки.
