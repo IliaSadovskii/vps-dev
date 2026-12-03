@@ -89,12 +89,12 @@ mkdir -p "$remote/tests/Arch"
 git -C "$remote" -c init.defaultBranch=main init >/dev/null 2>&1
 echo '<?php' > "$remote/tests/Arch/Remote.php"
 git -C "$remote" add -A && git -C "$remote" -c user.name=t -c user.email=t@t commit -m r >/dev/null 2>&1
-cp -r "$repo" "$tmp/repo2"
+cp -R "$repo" "$tmp/repo2"
 git -C "$tmp/repo2" fetch -q "$remote" main:refs/remotes/origin/main 2>/dev/null
 git -C "$tmp/repo2" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
 echo '<?php' > "$tmp/repo2/tests/Arch/Remote.php"
 # Только master — ветка по умолчанию.
-cp -r "$repo" "$tmp/repo3"
+cp -R "$repo" "$tmp/repo3"
 git -C "$tmp/repo3" branch -m main master
 
 # Субагент: id, текст задания, глубина запуска (2 — его запустил другой субагент).

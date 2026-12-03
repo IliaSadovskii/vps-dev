@@ -35,7 +35,7 @@ echo ""
 echo "→ Проверяю python-скрипты ролей"
 py_files=()
 while IFS= read -r f; do
-    head -n1 "$f" | grep -qE '^#!.*python' && py_files+=( "/work/${f#"${ROOT_DIR}/ansible/"}" )
+    grep -qE '^#!.*python' < <(head -n1 "$f") && py_files+=( "/work/${f#"${ROOT_DIR}/ansible/"}" )
 done < <(find "${ROOT_DIR}/ansible" -type f ! -name '*.j2' | sort)
 
 if [ ${#py_files[@]} -eq 0 ]; then
@@ -115,7 +115,7 @@ echo "→ Проверяю решения хука фона субагентов
 # не обязан звать человек), а незаданный глоб уехал бы в shellcheck строкой.
 shell_files=()
 while IFS= read -r f; do
-    head -n1 "$f" | grep -qE '^#!.*(bash|sh)\b' && shell_files+=( "${f#"${ROOT_DIR}/"}" )
+    grep -qE '^#!.*(bash|sh)\b' < <(head -n1 "$f") && shell_files+=( "${f#"${ROOT_DIR}/"}" )
 done < <(find "${ROOT_DIR}/scripts" "${ROOT_DIR}/ansible" -type f ! -name '*.j2' | sort)
 
 if docker image inspect koalaman/shellcheck:stable >/dev/null 2>&1 \

@@ -476,7 +476,7 @@ pick_targets() {
     if [ -n "$wanted" ]; then
         local one=""
         case "$wanted" in
-            ''|*[!0-9]*) printf '%s\n' "$names" | grep -qx -- "$wanted" && one="$wanted" ;;
+            ''|*[!0-9]*) grep -qx -- "$wanted" <<< "$names" && one="$wanted" ;;
             *)           one="$(printf '%s\n' "$names" | sed -n "${wanted}p")" ;;
         esac
         if [ -z "$one" ]; then
@@ -623,7 +623,7 @@ ensure_known_host() {
     fi
 
     actual="$(printf '%s\n' "$scan" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')"
-    if ! printf '%s\n' "$actual" | grep -qxF "$pinned"; then
+    if ! grep -qxF "$pinned" <<< "$actual"; then
         die "Машина ${name} (${addr}) показывает НЕ ТОТ ключ, что записан в servers.yml.
   Записан:  ${pinned}
   Показала: $(printf '%s' "$actual" | tr '\n' ' ')

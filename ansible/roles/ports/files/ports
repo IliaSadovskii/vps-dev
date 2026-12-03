@@ -256,7 +256,7 @@ cmd_doctor(){
   # 3) блок в реестре, но проект нигде не слушает (возможно, мусор)
   while read -r b nm; do
     [[ -n "$b" ]] || continue
-    live_ports | awk -v b="$b" '$1>=b && $1<=b+9' | grep -q . && continue
+    grep -q . < <(live_ports | awk -v b="$b" '$1>=b && $1<=b+9') && continue
     echo "${c_d}· ${b}-$((b+9)) ($nm): в реестре, но не запущен — норма, если проект просто выключен.${c_0}"
   done < <(registry_bases)
 
