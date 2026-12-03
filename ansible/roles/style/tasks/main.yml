@@ -311,11 +311,12 @@
       {{ style_claude_now | combine({'hooks': hooks})
          if style_claude_now.hooks | default({}, true) else style_claude_now }}
 
-- name: Желаемые outputStyle и skillOverrides
+- name: Желаемые outputStyle, autoCompactWindow и skillOverrides
   ansible.builtin.set_fact:
     style_claude_want: >-
       {{ style_claude_base | combine({
            'outputStyle': style_claude_output_style,
+           'autoCompactWindow': style_claude_auto_compact_window | int,
            'skillOverrides': (style_claude_now.skillOverrides | default({}))
                              | combine(style_claude_skill_overrides)}) }}
 
@@ -388,7 +389,7 @@
            | combine({'PreToolUse': style_claude_pre_others} if style_claude_pre_others else {})},
            recursive=false) }}
 
-- name: Ключи outputStyle, skillOverrides и свои хуки в settings.json, без хуков aoe
+- name: Ключи outputStyle, autoCompactWindow, skillOverrides и свои хуки в settings.json, без хуков aoe
   # Файлом владеет сам Claude Code (тема, уведомления, чужие хуки), поэтому
   # меняем свои ключи, вычищаем хуки aoe и переписываем остальное как было.
   ansible.builtin.copy:
