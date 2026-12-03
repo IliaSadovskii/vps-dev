@@ -135,14 +135,6 @@ echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
 "${ROOT_DIR}/scripts/test-context-handoff.sh"
 
-echo ""
-echo "→ Проверяю решения сторожа арх-тестов и решений плана"
-"${ROOT_DIR}/scripts/test-guard-decisions.sh"
-
-echo ""
-echo "→ Проверяю решения хука фона субагентов"
-"${ROOT_DIR}/scripts/test-agent-background.sh"
-
 # Сам shellcheck ставить на хост нельзя, поэтому запускаем его в контейнере.
 #
 # Образ не достался — расходимся по-разному, и это важно. На своей машине

@@ -153,7 +153,6 @@
     owner: root
     group: root
     mode: '0755'
-  register: style_context_handoff_file
 
 - name: Каталог настроек vps-dev
   ansible.builtin.file:
@@ -181,26 +180,6 @@
   ansible.builtin.copy:
     src: guard-destructive-db
     dest: "{{ style_install_dir }}/guard-destructive-db"
-    owner: root
-    group: root
-    mode: '0755'
-
-- name: Сторож арх-тестов и решений плана (guard-decisions)
-  # Субагент не правит tests/Arch и раздел «Решения» плана, кроме
-  # разрешения в задании; почему и как — в docstring скрипта.
-  ansible.builtin.copy:
-    src: guard-decisions
-    dest: "{{ style_install_dir }}/guard-decisions"
-    owner: root
-    group: root
-    mode: '0755'
-  register: style_guard_decisions_file
-
-- name: Хук фона субагентов (agent-background)
-  # Почему из главной сессии — фон, а изнутри субагента — нет: в docstring скрипта.
-  ansible.builtin.copy:
-    src: agent-background
-    dest: "{{ style_install_dir }}/agent-background"
     owner: root
     group: root
     mode: '0755'
@@ -329,6 +308,8 @@
 - name: Чужие группы хуков PreToolUse — начать с пустого
   # Как с PostToolBatch: своя группа — один хук с одним из сторожей, в том числе
   # по прежнему пути в ~/.claude/hooks, где он жил до переноса в репозиторий.
+  # Своими считаются и снятые хуки guard-decisions и agent-background (план
+  # paseo-process, Р5): их группы уходят из файла и обратно не ставятся.
   ansible.builtin.set_fact:
     style_claude_pre_others: []
 
@@ -347,30 +328,17 @@
                  '/home/' ~ style_user ~ '/.claude/hooks/guard-destructive-db.sh',
                  '/home/' ~ style_user ~ '/.claude/hooks/agent-background.sh'])
 
-- name: Желаемые сторожа и хук фона в PreToolUse
+- name: Желаемый сторож баз в PreToolUse
   ansible.builtin.set_fact:
     style_claude_want: >-
       {{ style_claude_want | combine({'hooks': (style_claude_want.hooks | default({}, true)) | combine({
-           'PreToolUse': style_claude_pre_others
-                         + [style_claude_background_hook, style_claude_guard_hook, style_claude_decisions_hook]})}) }}
+           'PreToolUse': style_claude_pre_others + [style_claude_guard_hook]})}) }}
   vars:
-    style_claude_background_hook:
-      matcher: Agent
-      hooks:
-        - type: command
-          command: "{{ style_install_dir }}/agent-background"
-          timeout: 10
     style_claude_guard_hook:
       matcher: Bash
       hooks:
         - type: command
           command: "{{ style_install_dir }}/guard-destructive-db"
-          timeout: 10
-    style_claude_decisions_hook:
-      matcher: "Edit|Write|NotebookEdit|Bash"
-      hooks:
-        - type: command
-          command: "{{ style_install_dir }}/guard-decisions"
           timeout: 10
 
 - name: Ключи outputStyle, skillOverrides и свои хуки в settings.json, без хуков aoe
@@ -390,70 +358,14 @@
     state: absent
   loop: [guard-destructive-db.sh, agent-background.sh]
 
-- name: Живая проверка хуков (hook-probe)
-  # Claude Code может поменять формат журнала или раскладку каталогов, а
-  # хуки ошибки глотают нарочно и тогда тихо перестают работать. Проба
-  # гоняет установленный хук на свежем журнале субагента этой машины; что
-  # и как проверяется — в docstring скрипта.
-  ansible.builtin.copy:
-    src: hook-probe
-    dest: "{{ style_install_dir }}/hook-probe"
-    owner: root
-    group: root
-    mode: '0755'
-  register: style_hook_probe_file
-
-- name: Где в роли лежит версия новее установленной (хук или проба)
-  # В check-режиме новая версия ещё не встала, проверен прежний хук: его
-  # сбой — предупреждение, а не падение выкатки.
-  ansible.builtin.set_fact:
-    style_hook_new:
-      context-handoff: "{{ style_context_handoff_file.changed or style_hook_probe_file.changed }}"
-      guard-decisions: "{{ style_guard_decisions_file.changed or style_hook_probe_file.changed }}"
-
-- name: Хуки context-handoff и guard-decisions работают на живых журналах
-  # От владельца журналов: журналы только читаются, хук идёт с временным
-  # HOME. И при выкатке, и в make check. Вывод: ok / silent / moved —
-  # проверено; skip — проверить было нечем.
-  ansible.builtin.command:
-    argv:
-      - "{{ style_install_dir }}/hook-probe"
-      - "{{ item }}"
-      - "{{ style_install_dir }}/{{ item }}"
-      - "/home/{{ style_user }}"
-  loop: [context-handoff, guard-decisions]
-  become: true
-  become_user: "{{ style_user }}"
-  register: style_hook_probes
-  check_mode: false
-  changed_when: false
-  failed_when: false
-
-- name: Сбой живой проверки хуков — выкатка упадёт в конце (post_tasks в site.yml)
-  # Не fail здесь: остальные роли должны примениться, а итог выкатки —
-  # красный (решение владельца 2026-11-11, план decisions-hold, Р10а).
-  ansible.builtin.set_fact:
-    style_hook_probe_failures: >-
-      {{ style_hook_probe_failures | default([]) + [item.item ~ ': '
-         ~ ((item.stdout | default('', true)) ~ ' ' ~ (item.stderr | default(item.msg | default(''), true))) | trim] }}
-  loop: "{{ style_hook_probes.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-  when:
-    - item.rc | default(1) != 0 or item.stdout | default('') is match('(silent|moved):')
-    - not (ansible_check_mode and style_hook_new[item.item] | bool)
-
-- name: ВНИМАНИЕ — живая проверка хука не прошла (проверка шла по прежней версии)
-  ansible.builtin.debug:
-    msg: >-
-      {{ item.item }}: в роли лежит другая версия хука или пробы — она встанет при выкатке;
-      проверен установленный: {{ item.stdout | default(item.msg | default(''), true) | trim }}
-  loop: "{{ style_hook_probes.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-  when:
-    - item.rc | default(1) != 0 or item.stdout | default('') is match('(silent|moved):')
-    - ansible_check_mode and style_hook_new[item.item] | bool
+- name: Без снятых хуков и пробы хуков
+  # План paseo-process, Р5: запрет исполнителю править арх-тесты и «Решения»
+  # держит правило, а не хук; живая проба была только для хуков. После
+  # записи settings.json: до неё хуки ещё ссылаются на эти файлы.
+  ansible.builtin.file:
+    path: "{{ style_install_dir }}/{{ item }}"
+    state: absent
+  loop: [guard-decisions, agent-background, hook-probe]
 
 # ═══ Служба ══════════════════════════════════════════════════════════
 
