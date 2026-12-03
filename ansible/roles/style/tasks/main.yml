@@ -162,21 +162,14 @@
     group: root
     mode: '0755'
 
-- name: Защищённые стенды для сторожа guard-destructive-db
-  # Раньше скрипта: без списка сторож закрывает всё стирающее. Владелец —
-  # root: агент список не правит. Путь зашит в скрипте.
-  ansible.builtin.copy:
-    dest: /etc/vps-dev/guard-destructive-db.conf
-    owner: root
-    group: root
-    mode: '0644'
-    content: |
-      # Пишет выкатка: style_guard_protected_stands роли style.
-      # Строка — compose-проект, пробел, название стенда.
-      {% for stand in style_guard_protected_stands %}{% for project in stand.projects %}{{ project }} {{ stand.label }}
-      {% endfor %}{% endfor %}
+- name: Без прежнего списка стендов сторожа
+  # Сторож читает файл ценных данных машины (роль dockergc, Р6 плана
+  # paseo-process); список из репозитория больше не нужен.
+  ansible.builtin.file:
+    path: /etc/vps-dev/guard-destructive-db.conf
+    state: absent
 
-- name: Сторож данных защищённых стендов (guard-destructive-db)
+- name: Сторож ценных данных (guard-destructive-db)
   ansible.builtin.copy:
     src: guard-destructive-db
     dest: "{{ style_install_dir }}/guard-destructive-db"

@@ -324,7 +324,7 @@ check 0 "$other" "cd ~/zadacha && docker compose down -v"
 
 # Цели не видно
 check 2 "$other" "docker volume prune -a"
-says "ценные данные проекта"
+says "ценные данные проектов"
 check 2 "$other" "docker volume prune -af"
 check 2 "$other" "docker volume prune --all --force"
 check 2 "$other" "docker volume prune --filter all=1 -f"
@@ -349,7 +349,7 @@ check 2 "$other" "docker exec -i \"\$(docker ps -qf name=postgres | head -1)\" d
 # Цель — переменная или подстановка: проект, контейнер или том не назван
 # прямо, и массовая уборка дойдёт до ценных данных
 check 2 "$other" "docker compose ls -q | while read p; do docker compose -p \"\$p\" down -v; done"
-says "ценные данные проекта"
+says "ценные данные проектов"
 says "явно"
 check 2 "$other" "docker compose ls -q | grep proj- | while read p; do docker compose -p \"\$p\" down -v; done"
 check 2 "$other" "docker volume ls -q | while read v; do docker volume rm \"\$v\"; done"

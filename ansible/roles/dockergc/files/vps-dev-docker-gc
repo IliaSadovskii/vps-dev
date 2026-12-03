@@ -35,8 +35,9 @@
 #     `docker run` без `--rm`. Когда том перестал использоваться, Docker не
 #     помнит, поэтому скрипт ведёт свой учёт (volumes-seen.json): первое
 #     наблюдение только записывается, снос — через выдержку после него.
-#     НЕ трогает: тома защищённых проектов (`DOCKERGC_PROTECTED_PROJECTS` —
-#     живые стенды, данные которых нужны, даже когда они погашены), тома с
+#     НЕ трогает: тома проектов из файла ценных данных машины
+#     (`VPS_DEV_VALUABLE_DATA`, /etc/vps-dev/valuable-data.conf — даже
+#     погашенных; файл не читается — не сносит ни одного тома), тома с
 #     меткой `vps-dev.keep`, именованные тома без метки compose (их кто-то
 #     создал руками и намеренно).
 #
@@ -48,7 +49,7 @@
 # --hard: жёсткий проход, его зовёт сторож диска (vps-dev-disk-guard), когда
 # диск заполнен выше порога. Весь кэш сборки и все образы без контейнеров,
 # включая скачанные (перекачаются при следующем запуске). Правила для томов
-# и контейнеров в жёстком проходе НЕ строже обычных: данные стендов по
+# и контейнеров в жёстком проходе НЕ строже обычных: данные проектов по
 # заполненности диска не сносятся, только по своим признакам.
 #
 # Ничего не трогает: работающие контейнеры и их тома, образы младше
@@ -72,7 +73,23 @@ IMAGE_GRACE_H = float(os.environ.get("DOCKERGC_IMAGE_GRACE_HOURS", "72"))
 VOLUME_GRACE_H = float(os.environ.get("DOCKERGC_VOLUME_GRACE_HOURS", "24"))
 BUILDCACHE_MAX_AGE_H = float(os.environ.get("DOCKERGC_BUILDCACHE_MAX_AGE_HOURS", "168"))
 BUILDCACHE_MAX_SIZE = os.environ.get("DOCKERGC_BUILDCACHE_MAX_SIZE", "5GB")
-PROTECTED = {p for p in os.environ.get("DOCKERGC_PROTECTED_PROJECTS", "").replace(",", " ").split() if p}
+VALUABLE_FILE = os.environ.get("VPS_DEV_VALUABLE_DATA", "/etc/vps-dev/valuable-data.conf")
+
+
+def valuable_projects(path):
+    """Проекты из файла ценных данных: первое слово строки, # — комментарий.
+    Нет файла — пустое множество; не читается — None (беречь всё)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        return set()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return {line.split()[0] for line in lines if line.strip() and not line.lstrip().startswith("#")}
+
+
+PROTECTED = valuable_projects(VALUABLE_FILE)
 LOG_FILE = os.environ.get("DOCKERGC_LOG_FILE", "/var/lib/vps-dev/dockergc/dockergc.log")
 SEEN_FILE = os.path.join(os.path.dirname(LOG_FILE), "volumes-seen.json")
 KEEP_LABEL = "vps-dev.keep"
@@ -133,8 +150,10 @@ def labels_of(obj):
 
 
 def protected(project, name=""):
-    """Проект из списка защищённых — по метке или по префиксу имени тома
-    (`listate_postgres-data`), если метки нет."""
+    """Проект из файла ценных данных — по метке или по префиксу имени тома
+    (`myapp_postgres-data`), если метки нет. Файл не читается — всё."""
+    if PROTECTED is None:
+        return True
     if project and project in PROTECTED:
         return True
     return bool(name) and name.split("_", 1)[0] in PROTECTED
