@@ -27,6 +27,10 @@
 #     Копию с несохранённой работой сторож не трогает никогда — только
 #     называет в журнале и в уведомлении. В /tmp смотрит лишь на каталоги
 #     верхнего уровня с .git: прочий мусор /tmp — забота systemd-tmpfiles.
+#     Копии рабочих мест Paseo (PASEO_DIR, его worktrees.root) лежат на два
+#     уровня ниже — <корень>/<хеш проекта>/<имя>; сторож судит каждую
+#     копию, а не каталог проекта целиком. Остальные каталоги STANDS_DIRS —
+#     по-прежнему целиком: группа копий одного окружения живёт и уходит вместе.
 #     После сноса копий зовётся vps-dev-docker-gc: контейнеры снесённой
 #     копии он снимает правилом «осиротевший проект», именованные тома —
 #     нет (план paseo-process, Р6: их убирает проект).
@@ -54,6 +58,7 @@ from datetime import datetime, timezone
 THRESHOLD = int(os.environ.get("DISKGUARD_THRESHOLD_PERCENT", "80"))
 IDLE_HOURS = float(os.environ.get("DISKGUARD_IDLE_HOURS", "24"))
 STANDS_DIRS = os.environ.get("DISKGUARD_STANDS_DIRS", "/projects/.stands").split()
+PASEO_DIR = os.environ.get("DISKGUARD_PASEO_DIR", "")
 TMP_DIR = os.environ.get("DISKGUARD_TMP_DIR", "/tmp")
 DEPLOY_USER = os.environ.get("DISKGUARD_DEPLOY_USER", "dev")
 NTFY_URL = os.environ.get("DISKGUARD_NTFY_URL", "")
@@ -153,13 +158,23 @@ def git_unsaved(path):
     return ""
 
 
+def subdirs(base):
+    if os.path.isdir(base) and not os.path.islink(base):
+        for name in sorted(os.listdir(base)):
+            path = os.path.join(base, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                yield path
+
+
 def candidates():
+    paseo = os.path.realpath(PASEO_DIR) if PASEO_DIR else ""
     for base in STANDS_DIRS:
-        if os.path.isdir(base):
-            for name in sorted(os.listdir(base)):
-                path = os.path.join(base, name)
-                if os.path.isdir(path) and not os.path.islink(path):
-                    yield path
+        for path in subdirs(base):
+            if os.path.realpath(path) != paseo:
+                yield path
+    if paseo:
+        for project in subdirs(paseo):
+            yield from subdirs(project)
     if os.path.isdir(TMP_DIR):
         for name in sorted(os.listdir(TMP_DIR)):
             path = os.path.join(TMP_DIR, name)
