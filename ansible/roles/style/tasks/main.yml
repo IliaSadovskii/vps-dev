@@ -252,6 +252,16 @@
          | rejectattr('provider', 'in', (style_paseo_providers | list) + style_paseo_providers_retired)
          | sort(attribute='provider') | list }}
 
+- name: Провайдеры Paseo, которые сейчас недоступны
+  # Стоят, но не available (нет входа, не отвечает) — временно: профили
+  # таких выкатка не заводит заново, но и не убирает (ниже).
+  ansible.builtin.set_fact:
+    style_paseo_resting: >-
+      {{ ((style_paseo_provider_ls.stdout | from_json) if style_paseo_listed else [])
+         | rejectattr('status', 'equalto', 'available')
+         | rejectattr('provider', 'in', (style_paseo_providers | list) + style_paseo_providers_retired)
+         | map(attribute='provider') | sort | list }}
+
 - name: Claude — первым в списке профилей
   ansible.builtin.set_fact:
     style_paseo_installed: >-
@@ -290,11 +300,33 @@
   loop_control:
     label: "{{ item.1.name }} · {{ item.0.label }}"
 
+- name: Профили недоступных провайдеров — начать с пустого
+  ansible.builtin.set_fact:
+    style_paseo_profiles_kept: []
+
+- name: Профили недоступных провайдеров — оставить как были
+  # Прежний свой провайдер в профиле (codex-readonly) выкатка убирает —
+  # такой профиль переводим на сам провайдер, чтобы он не ссылался в пустоту.
+  ansible.builtin.set_fact:
+    style_paseo_profiles_kept: >-
+      {{ style_paseo_profiles_kept + [old | combine({'provider': item.0}
+                                                    if old.provider | default('') in style_paseo_providers_retired else {})] }}
+  vars:
+    old: >-
+      {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+         | selectattr('id', 'equalto', 'vps-dev-' ~ item.1.id ~ ('' if item.0 == 'claude' else '-' ~ item.0))
+         | first | default({}) }}
+  when: old | length > 0
+  loop: "{{ style_paseo_resting | product(style_paseo_roles) | list }}"
+  loop_control:
+    label: "{{ item.1.name }} · {{ item.0 }}"
+
 - name: Профили Paseo целиком — чужие как есть, свои заново
   # Свои — по префиксу id vps-dev-: выкатка ставит их заново (промпт мог
-  # поменяться), а профили провайдера, которого больше нет, уходят. Paseo
-  # не ответил о провайдерах — заново только те, что собрали; остальные
-  # свои остаются, чтобы сбой не стёр профили Codex и прочих.
+  # поменяться), профили недоступного сейчас провайдера оставляет как были,
+  # а профили провайдера, которого больше нет, уходят. Paseo не ответил о
+  # провайдерах — заново только те, что собрали; остальные свои остаются,
+  # чтобы сбой не стёр профили Codex и прочих.
   ansible.builtin.set_fact:
     style_paseo_profiles_want: >-
       {{ ((style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
@@ -302,7 +334,7 @@
           if style_paseo_listed else
           (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
           | rejectattr('id', 'in', style_paseo_profiles_ours | map(attribute='id') | list) | list)
-         + style_paseo_profiles_ours }}
+         + style_paseo_profiles_kept + style_paseo_profiles_ours }}
 
 - name: Свои провайдеры и профили в config.json Paseo
   # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
