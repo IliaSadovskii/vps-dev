@@ -36,9 +36,12 @@
 #     скрипт помнит папки проектов (projects-seen.json); папка неизвестна —
 #     том остаётся. Когда том перестал использоваться, Docker тоже не
 #     помнит: первое наблюдение пишется в volumes-seen.json, снос — через
-#     выдержку после него. НЕ трогает: тома проекта, у которого жива хоть
-#     одна папка, даже без контейнеров; тома с меткой `vps-dev.keep`; тома
-#     без проекта compose — именованные руками и безымянные.
+#     выдержку после него. Так же, по выдержке, уходит безымянный том без
+#     проекта compose, на который не смотрит ни один контейнер, — `docker
+#     run` без `--rm`; к проектам он не относится, это обычный prune Docker.
+#     НЕ трогает: тома проекта, у которого жива хоть одна папка, даже без
+#     контейнеров; тома с меткой `vps-dev.keep`; именованные руками тома без
+#     проекта compose.
 #
 # Кэш сборки (`docker builder prune`) убирается по возрасту и по потолку
 # размера: он ничей, воссоздаётся сам на следующей сборке, трогать его
@@ -302,8 +305,9 @@ def main():
         if name in used_volumes or KEEP_LABEL in labels:
             continue
         if not project:
-            continue  # не compose: именованный руками или безымянный
-        if project in projects_with_containers or project in live_projects or project not in folders:
+            if not ANON_VOLUME.match(name):
+                continue  # именованный руками — намеренно
+        elif project in projects_with_containers or project in live_projects or project not in folders:
             continue  # папка жива или неизвестна
         first = seen.get(name, now)
         still_seen[name] = first
@@ -323,12 +327,12 @@ def main():
     if vol_removed:
         total = sum(s for _, s in vol_removed)
         report.append(
-            f"тома проектов без папки дольше {VOLUME_GRACE_H:.0f} ч ({human(total)}): "
+            f"тома проектов без папки и безымянные дольше {VOLUME_GRACE_H:.0f} ч ({human(total)}): "
             + ", ".join(f"{short(n)} {human(s)}" for n, s in vol_removed)
         )
     if vol_waiting:
         report.append(
-            "тома проектов без папки, снос после выдержки: "
+            "тома проектов без папки и безымянные, снос после выдержки: "
             + ", ".join(f"{short(n)} {human(s)} (через {max(h, 0):.0f} ч)" for n, s, h in vol_waiting)
         )
 
