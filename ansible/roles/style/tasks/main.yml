@@ -216,7 +216,7 @@
       {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
          | rejectattr('id', 'in', style_paseo_profiles | map(attribute='id') | list) | list }}
 
-- name: Свои профили Paseo — исполнитель, ревьюер, исследователь
+- name: Свои профили Paseo — мастер, исполнитель, ревьюер, исследователь
   ansible.builtin.set_fact:
     style_paseo_profiles_want: >-
       {{ style_paseo_profiles_want + [{

@@ -112,8 +112,8 @@ style_claude_agents_dir: "/home/{{ style_user }}/.claude/agents"
 style_context_handoff_limit: 500000
 style_context_handoff_step: 100000
 
-# Профили ролей Paseo (план paseo-process, Р1): исполнителя, ревьюера и
-# исследователя мастер запускает агентами Paseo. Профиль — провайдер,
+# Профили ролей Paseo (план paseo-process, Р1): мастера запускает владелец,
+# исполнителя, ревьюера и исследователя мастер запускает агентами Paseo. Профиль — провайдер,
 # модель, режим и системный промпт; create_agent берёт их из list_profiles
 # (параметра «профиль» у него нет). Промпт дописывается к системному
 # промпту Claude Code, общий CLAUDE.md агент читает как обычно. Выкатка
@@ -145,6 +145,14 @@ style_paseo_providers:
     disallowedTools: [Edit, Write, NotebookEdit]
 
 style_paseo_profiles:
+  # Мастер — обычный claude: правит план, признака исполнителя у него нет.
+  - id: vps-dev-master
+    name: Мастер
+    provider: claude
+    prompt: work-master.md.j2
+    notes: >-
+      Разговор с владельцем: план, раздача работы исполнителям, ревьюерам и
+      исследователям, отчёт.
   - id: vps-dev-executor
     name: Исполнитель
     provider: claude-executor
