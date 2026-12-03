@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+// Агенты Paseo с занятым контекстом — для наблюдателя передачи
+// (`context-handoff paseo`, план paseo-process, Р5а).
+//
+//     paseo-agent-usage АДРЕС    (host:port демона, поле listen из `paseo status --json`)
+//
+// Печатает JSON-массив неархивных агентов, и фоновых тоже: id, provider,
+// status, labels, archivedAt, activeTurnId (идущий ход или null), lastUsage
+// (в нём contextWindowUsedTokens и contextWindowMaxTokens, если провайдер их
+// сообщил). Только читает.
+//
+// Почему не CLI: `paseo inspect --json` и `paseo ls --json` из lastUsage
+// отдают только токены хода, без занятого контекста (Paseo 0.18.2). Он есть
+// в снимке агента — его отдаёт MCP get_agent_status и публичный SDK
+// @getpaseo/client. SDK берём тот, что стоит внутри пакета CLI: версия
+// совпадает с демоном, оба ставятся одним пакетом и всегда последними (Р8).
+// Пароля у демона нет — границу держит Tailscale (roles/paseo).
+"use strict";
+
+const { createRequire } = require("node:module");
+const { realpathSync } = require("node:fs");
+const { delimiter, join } = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+const PAGE = 200;
+
+function which(name) {
+  for (const dir of (process.env.PATH || "").split(delimiter)) {
+    if (!dir) continue;
+    try {
+      return realpathSync(join(dir, name));
+    } catch {
+      // нет в этом каталоге — следующий
+    }
+  }
+  throw new Error(`${name} не найден в PATH`);
+}
+
+async function main() {
+  const listen = process.argv[2];
+  if (process.argv.length !== 3 || !/^[\w.:[\]-]+$/.test(listen)) {
+    throw new Error("использование: paseo-agent-usage host:port");
+  }
+  const sdk = createRequire(which("paseo")).resolve("@getpaseo/client");
+  const { createPaseoClient } = await import(pathToFileURL(sdk).href);
+  const client = createPaseoClient({
+    url: `ws://${listen}/ws`,
+    reconnect: { enabled: false },
+    connectTimeoutMs: 10000,
+  });
+  await client.connect();
+  const agents = [];
+  try {
+    let cursor;
+    do {
+      const res = await client.agents.list({
+        includeBackground: true,
+        filter: { includeBackground: true },
+        page: { limit: PAGE, ...(cursor ? { cursor } : {}) },
+        timeout: 15000,
+      });
+      for (const entry of res.entries) {
+        const a = entry.agent;
+        agents.push({
+          id: a.id,
+          provider: a.provider,
+          status: a.status,
+          labels: a.labels || {},
+          archivedAt: a.archivedAt || null,
+          activeTurnId: (a.activeTurn && a.activeTurn.turnId) || null,
+          lastUsage: a.lastUsage || null,
+        });
+      }
+      cursor = res.pageInfo && res.pageInfo.hasMore ? res.pageInfo.nextCursor : null;
+    } while (cursor);
+  } finally {
+    await client.close();
+  }
+  process.stdout.write(JSON.stringify(agents) + "\n");
+}
+
+main().catch((err) => {
+  process.stderr.write(`paseo-agent-usage: ${err && err.message ? err.message : err}\n`);
+  process.exit(1);
+});

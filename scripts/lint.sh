@@ -135,6 +135,10 @@ echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
 "${ROOT_DIR}/scripts/test-context-handoff.sh"
 
+echo ""
+echo "→ Проверяю, кому из агентов Paseo наблюдатель напоминает о передаче"
+"${ROOT_DIR}/scripts/test-context-handoff-paseo.sh"
+
 # Сам shellcheck ставить на хост нельзя, поэтому запускаем его в контейнере.
 #
 # Образ не достался — расходимся по-разному, и это важно. На своей машине

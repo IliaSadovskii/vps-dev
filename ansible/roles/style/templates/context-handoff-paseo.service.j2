@@ -1,0 +1,15 @@
+# Управляется Ansible: roles/style/templates/context-handoff-paseo.service.j2
+[Unit]
+Description=Передача по порогу контекста: напомнить исполнителям Paseo
+After=paseo.service
+
+[Service]
+Type=oneshot
+# Под {{ style_user }} — тем же, под кем работает демон Paseo: CLI находит
+# его по ~/.paseo, отметки «уже напоминали» — в ~/.cache/context-handoff.
+User={{ style_user }}
+ExecStart={{ style_install_dir }}/context-handoff paseo {{ style_context_handoff_limit | int }}
+# Прогон сам укладывается в 2 минуты (PASEO_BUDGET в скрипте): с запасом
+# меньше этого потолка, чтобы systemd не оборвал его между отметкой и отправкой.
+TimeoutStartSec=3min
+NoNewPrivileges=true

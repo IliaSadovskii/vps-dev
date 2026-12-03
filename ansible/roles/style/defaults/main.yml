@@ -51,12 +51,19 @@ style_targets:
 # ~/.claude/settings.json, остальное содержимое файла не трогается.
 style_claude_output_style: Concise
 
-# Окно автосжатия Claude Code (`autoCompactWindow`) — для всех моделей.
-# С 2.1.334 умолчание на моделях с окном 1M — около 400K (сжатие на ~367K);
-# 1000000 возвращает прежнее (сжатие около 967K). Длину контекста держит
-# передача по хуку context-handoff (style_context_handoff_limit, 500 тыс.),
-# одна на всех агентов, независимо от провайдера. Запись
-# modelSettings.<модель>.autoCompactWindow перекрыла бы этот ключ — её нет.
+# Окно автосжатия Claude Code — для всех моделей, переменной
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW в env ~/.claude/settings.json (токены, целое
+# от 100000). С 2.1.334 умолчание на моделях с окном 1M — около 400K (сжатие
+# на ~367K); 1000000 возвращает прежнее (сжатие около 967K). Переменная, а не
+# ключ autoCompactWindow: по документации (code.claude.com/docs/en/model-config,
+# «Set the auto-compact window», прочитано 2026-12-03) она сильнее /autocompact,
+# флага --autocompact, ключа и записей modelSettings.<модель>.autoCompactWindow,
+# которые /autocompact сохраняет сам; env из settings.json Claude Code читает
+# при старте и применяет к идущей сессии при сохранении файла.
+# Длину контекста регулирует передача на 500 тыс. у исполнителей
+# (style_context_handoff_limit): субагентам Claude — хук, агентам Paseo —
+# наблюдатель. Мастер передачу не делает и сжимается у края окна — так
+# задумано (слово владельца 2026-12-03).
 style_claude_auto_compact_window: 1000000
 
 # Скиллы, которые на сервере разработки не нужны. claude.ai: инструменты
@@ -109,77 +116,101 @@ style_machine_marker: "<!-- ─────── vps-dev: машина, пиш�
 style_claude_agents_dir: "/home/{{ style_user }}/.claude/agents"
 
 # Передача по порогу контекста. Исполнитель живёт сотни ходов, каждый ход
-# перечитывает весь контекст, а свой размер агент не видит. Хук
-# PostToolBatch context-handoff считает его по журналу и с порога
-# напоминает: закоммитить и вернуть мастеру передачу «нужен преемник».
-# Напоминает субагенту Claude Code и исполнителю Paseo (переменная
-# окружения его профиля, см. style_paseo_profiles); мастеру, ревьюеру, у
-# Explore, Plan и fork молчит (план paseo-process, Р5а). Повторяет после
-# роста ещё на шаг, а не на каждом ходе. Автосжатие не выключаем, а держим
-# у края окна (style_claude_auto_compact_window): передача в выбранной
-# агентом точке надёжнее сводки посреди фичи (план 2026-10-27).
+# перечитывает весь контекст, а свой размер агент не видит. С порога он
+# получает напоминание: закоммитить и вернуть мастеру передачу «нужен
+# преемник». Каждый исполнитель — от одного источника (план paseo-process,
+# Р5а): субагенту Claude Code — хук PostToolBatch context-handoff (размер по
+# журналу; у Explore, Plan, fork, ревьюера и исследователя молчит, повторяет
+# после роста ещё на шаг); агенту Paseo любого провайдера с меткой
+# vps-dev.role=executor — наблюдатель `context-handoff paseo` по таймеру раз
+# в минуту: в идущий ход, с проверкой доставки (окно модели меньше 625 тыс. —
+# порог 80% окна). Основной сессии Claude Code хук не напоминает: мастер
+# передачу не делает. Автосжатие не выключаем, а держим у края окна
+# (style_claude_auto_compact_window): передача в выбранной агентом точке
+# надёжнее сводки посреди фичи (план 2026-10-27).
 style_context_handoff_limit: 500000
 style_context_handoff_step: 100000
 
 # Профили ролей Paseo (план paseo-process, Р1): мастера запускает владелец,
-# исполнителя, ревьюера и исследователя мастер запускает агентами Paseo. Профиль — провайдер,
-# модель, режим и системный промпт; create_agent берёт их из list_profiles
-# (параметра «профиль» у него нет). Промпт дописывается к системному
-# промпту Claude Code, общий CLAUDE.md агент читает как обычно. Выкатка
-# правит в ~/.paseo/config.json только свои профили (по id) и своих
-# провайдеров — через `paseo daemon config set`: Paseo сам проверяет файл
-# и применяет его без перезапуска демона, остальное в файле не трогается.
-# Модель и режим — как у мастера; модель сменилась — правь здесь.
+# исполнителя, ревьюера и исследователя мастер запускает агентами Paseo.
+# Роль — набор промптов, его подхватит агент любого провайдера: выкатка
+# заводит профиль на каждую роль (style_paseo_roles) для каждого провайдера,
+# который Paseo видит на машине (`paseo provider ls`, «available»), с именем
+# «Исполнитель · Codex». Новый провайдер — профили появятся сами при
+# следующей выкатке, ручных шагов нет (слово владельца 2026-12-03). Профиль —
+# провайдер, модель, режим и системный промпт; create_agent берёт их из
+# list_profiles (параметра «профиль» у него нет). Выкатка правит в
+# ~/.paseo/config.json только свои профили (id с префиксом vps-dev-) и своих
+# провайдеров — через `paseo daemon config set`: Paseo сам проверяет файл и
+# применяет его без перезапуска демона, остальное в файле не трогается.
 style_paseo_home: "{{ paseo_home | default('/home/' ~ style_user ~ '/.paseo') }}"
 style_paseo_model: claude-opus-5-5
 style_paseo_mode: bypassPermissions
 
-# Свои провайдеры Paseo — тот же Claude с добавкой, которой у профиля нет.
-# Исполнителю — переменная окружения: признак для хука context-handoff
-# (имя и значение зашиты в хуке, ROLE_ENV). Ревьюеру и исследователю —
-# запрет инструментов правки (disallowedTools Claude Code); Bash остаётся —
-# он нужен для git diff, запросов к рабочему месту и чтения, так что запрет — от
-# ошибки, а не от умысла.
+# Чем провайдер отличается в профиле: модель, режим и свой провайдер для
+# ролей «только чтение» (ниже). Провайдера здесь нет — его профили без модели
+# и режима (умолчания провайдера) и без запрета правки. Claude — модель и
+# режим как у мастера; модель сменилась — правь здесь. Codex — full-access:
+# без вопросов о разрешениях, как bypassPermissions у Claude; ревьюеру и
+# исследователю Codex права те же, «код не меняешь» — правило в промпте роли:
+# песочница read-only закрыла бы им и разрешённые тесты, gh и запросы к
+# рабочему месту, а Bash у ревьюера Claude открыт.
+style_paseo_provider_settings:
+  claude:
+    model: "{{ style_paseo_model }}"
+    modeId: "{{ style_paseo_mode }}"
+    readonly: claude-readonly
+  codex:
+    modeId: full-access
+
+# Свои провайдеры Paseo — тот же CLI с добавкой, которой у профиля нет:
+# ревьюеру и исследователю — запрет правки средствами самого провайдера.
+# Есть только у Claude — disallowedTools (Bash остаётся — он нужен для
+# git diff, тестов, запросов к рабочему месту и чтения, так что запрет — от
+# ошибки, а не от умысла).
 style_paseo_providers:
-  claude-executor:
-    extends: claude
-    label: Claude — исполнитель
-    description: Claude Code с признаком исполнителя для хука context-handoff
-    env:
-      VPS_DEV_AGENT_ROLE: executor
   claude-readonly:
     extends: claude
     label: Claude — без правки
     description: Claude Code без инструментов правки (Edit, Write, NotebookEdit)
     disallowedTools: [Edit, Write, NotebookEdit]
 
-style_paseo_profiles:
-  # Мастер — обычный claude: правит план, признака исполнителя у него нет.
-  - id: vps-dev-master
+# Прежние свои провайдеры — выкатка убирает их из config.json. claude-executor
+# давал исполнителю переменную для хука context-handoff; теперь исполнителя
+# Paseo узнаёт наблюдатель по метке, которую ставит мастер, у любого провайдера.
+# codex-readonly держал ревьюера Codex в песочнице read-only — снят (выше).
+style_paseo_providers_retired: [claude-executor, codex-readonly]
+
+# Роли. id профиля — vps-dev-<роль> у Claude (как было) и
+# vps-dev-<роль>-<провайдер> у остальных; readonly — роли нужен запрет правки.
+style_paseo_roles:
+  # Мастер правит план, метки исполнителя у него нет.
+  - id: master
     name: Мастер
-    provider: claude
     prompt: work-master.md.j2
+    readonly: false
     notes: >-
       Разговор с владельцем: план, раздача работы исполнителям, ревьюерам и
       исследователям, отчёт.
-  - id: vps-dev-executor
+  - id: executor
     name: Исполнитель
-    provider: claude-executor
     prompt: part-executor.md.j2
+    readonly: false
     notes: >-
       Кусок задачи по заданию мастера: код, тесты, коммиты в ветку задачи.
-      Запускай в своём worktree (create_workspace).
-  - id: vps-dev-reviewer
+      Запускай в своём worktree (create_workspace) с меткой (labels)
+      {"vps-dev.role": "executor"} — по ней наблюдатель напомнит о передаче.
+  - id: reviewer
     name: Ревьюер
-    provider: claude-readonly
     prompt: part-reviewer.md.j2
+    readonly: true
     notes: >-
       Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,
       решения, объём (дифф), рабочее место.
-  - id: vps-dev-researcher
+  - id: researcher
     name: Исследователь
-    provider: claude-readonly
     prompt: part-researcher.md.j2
+    readonly: true
     notes: >-
       Варианты решения, которое дорого переделать, — с ценой, источниками
       и датами; ничего не правит.
