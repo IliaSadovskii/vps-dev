@@ -136,6 +136,10 @@ echo "→ Проверяю, какие копии судит сторож дис
 "${ROOT_DIR}/scripts/test-disk-guard.sh"
 
 echo ""
+echo "→ Проверяю, как роль session раскладывает скиллы"
+"${ROOT_DIR}/scripts/test-session-skills.sh"
+
+echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
 "${ROOT_DIR}/scripts/test-context-handoff.sh"
 
