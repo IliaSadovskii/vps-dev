@@ -205,7 +205,7 @@
 
 # ═══ Paseo: профили ролей ════════════════════════════════════════════
 # Зачем и почему через `paseo daemon config set` — в defaults
-# (style_paseo_profiles).
+# (style_paseo_roles).
 
 - name: Есть ли config.json Paseo
   ansible.builtin.stat:
@@ -224,27 +224,85 @@
       {{ (style_paseo_raw.content | b64decode | from_json)
          if style_paseo_config.stat.exists else {} }}
 
-- name: Чужие профили Paseo — как есть
-  # Свой профиль — по id; его выкатка ставит заново (промпт мог поменяться).
-  ansible.builtin.set_fact:
-    style_paseo_profiles_want: >-
-      {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
-         | rejectattr('id', 'in', style_paseo_profiles | map(attribute='id') | list) | list }}
+- name: Какие провайдеры Paseo стоят на машине
+  # Спрашиваем сам Paseo: он видит и встроенных (claude, codex, opencode…),
+  # и заведённых в config.json (kimi через ACP). Ответа нет (демон не
+  # поднялся, сухой прогон на свежей машине) — профили только для Claude.
+  ansible.builtin.command:
+    argv: [paseo, provider, ls, --json, --home, "{{ style_paseo_home }}"]
+  become: true
+  become_user: "{{ style_user }}"
+  register: style_paseo_provider_ls
+  changed_when: false
+  failed_when: false
+  check_mode: false
 
-- name: Свои профили Paseo — мастер, исполнитель, ревьюер, исследователь
+- name: Ответил ли Paseo о провайдерах
+  ansible.builtin.set_fact:
+    style_paseo_listed: >-
+      {{ style_paseo_provider_ls.rc == 0 and (style_paseo_provider_ls.stdout | trim)[:1] == '[' }}
+
+- name: Провайдеры, для которых заводим профили ролей
+  # Только доступные; свои «без правки» и снятые — не провайдеры ролей.
+  ansible.builtin.set_fact:
+    style_paseo_installed: >-
+      {{ ((style_paseo_provider_ls.stdout | from_json) if style_paseo_listed
+          else [{'provider': 'claude', 'label': 'Claude', 'status': 'available'}])
+         | selectattr('status', 'equalto', 'available')
+         | rejectattr('provider', 'in', (style_paseo_providers | list) + style_paseo_providers_retired)
+         | sort(attribute='provider') | list }}
+
+- name: Claude — первым в списке профилей
+  ansible.builtin.set_fact:
+    style_paseo_installed: >-
+      {{ (style_paseo_installed | selectattr('provider', 'equalto', 'claude') | list)
+         + (style_paseo_installed | rejectattr('provider', 'equalto', 'claude') | list) }}
+
+- name: Сказать, если Paseo не ответил о провайдерах
+  ansible.builtin.debug:
+    msg: >-
+      `paseo provider ls` не ответил ({{ style_paseo_provider_ls.stderr | default('', true) | trim | truncate(200) }}) —
+      профили ролей обновляю только для Claude, профили других провайдеров
+      оставляю как были; следующая выкатка обновит и их.
+  when: not style_paseo_listed
+
+- name: Свои профили Paseo — каждая роль для каждого провайдера — начать с пустого
+  ansible.builtin.set_fact:
+    style_paseo_profiles_ours: []
+
+- name: Свои профили Paseo — каждая роль для каждого провайдера
+  ansible.builtin.set_fact:
+    style_paseo_profiles_ours: >-
+      {{ style_paseo_profiles_ours + [{
+           'id': 'vps-dev-' ~ role.id ~ ('' if base.provider == 'claude' else '-' ~ base.provider),
+           'name': role.name ~ ' · ' ~ base.label,
+           'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider),
+           'systemPrompt': lookup('ansible.builtin.template', role.prompt) | trim,
+           'notes': role.notes ~ (' У этого провайдера запрета правки нет — только правило в промпте.'
+                                  if role.readonly and tuned.readonly is not defined else '')}
+         | combine({'model': tuned.model} if tuned.model is defined else {})
+         | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {})] }}
+  vars:
+    base: "{{ item.0 }}"
+    role: "{{ item.1 }}"
+    tuned: "{{ style_paseo_provider_settings[item.0.provider] | default({}) }}"
+  loop: "{{ style_paseo_installed | product(style_paseo_roles) | list }}"
+  loop_control:
+    label: "{{ item.1.name }} · {{ item.0.label }}"
+
+- name: Профили Paseo целиком — чужие как есть, свои заново
+  # Свои — по префиксу id vps-dev-: выкатка ставит их заново (промпт мог
+  # поменяться), а профили провайдера, которого больше нет, уходят. Paseo
+  # не ответил о провайдерах — заново только те, что собрали; остальные
+  # свои остаются, чтобы сбой не стёр профили Codex и прочих.
   ansible.builtin.set_fact:
     style_paseo_profiles_want: >-
-      {{ style_paseo_profiles_want + [{
-           'id': item.id,
-           'name': item.name,
-           'provider': item.provider,
-           'model': style_paseo_model,
-           'modeId': style_paseo_mode,
-           'systemPrompt': lookup('ansible.builtin.template', item.prompt) | trim,
-           'notes': item.notes}] }}
-  loop: "{{ style_paseo_profiles }}"
-  loop_control:
-    label: "{{ item.name }}"
+      {{ ((style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+          | rejectattr('id', 'match', 'vps-dev-') | list
+          if style_paseo_listed else
+          (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+          | rejectattr('id', 'in', style_paseo_profiles_ours | map(attribute='id') | list) | list)
+         + style_paseo_profiles_ours }}
 
 - name: Свои провайдеры и профили в config.json Paseo
   # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без

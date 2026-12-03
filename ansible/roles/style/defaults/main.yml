@@ -132,62 +132,90 @@ style_context_handoff_limit: 500000
 style_context_handoff_step: 100000
 
 # Профили ролей Paseo (план paseo-process, Р1): мастера запускает владелец,
-# исполнителя, ревьюера и исследователя мастер запускает агентами Paseo. Профиль — провайдер,
-# модель, режим и системный промпт; create_agent берёт их из list_profiles
-# (параметра «профиль» у него нет). Промпт дописывается к системному
-# промпту Claude Code, общий CLAUDE.md агент читает как обычно. Выкатка
-# правит в ~/.paseo/config.json только свои профили (по id) и своих
-# провайдеров — через `paseo daemon config set`: Paseo сам проверяет файл
-# и применяет его без перезапуска демона, остальное в файле не трогается.
-# Модель и режим — как у мастера; модель сменилась — правь здесь.
+# исполнителя, ревьюера и исследователя мастер запускает агентами Paseo.
+# Роль — набор промптов, его подхватит агент любого провайдера: выкатка
+# заводит профиль на каждую роль (style_paseo_roles) для каждого провайдера,
+# который Paseo видит на машине (`paseo provider ls`, «available»), с именем
+# «Исполнитель · Codex». Новый провайдер — профили появятся сами при
+# следующей выкатке, ручных шагов нет (слово владельца 2026-12-03). Профиль —
+# провайдер, модель, режим и системный промпт; create_agent берёт их из
+# list_profiles (параметра «профиль» у него нет). Выкатка правит в
+# ~/.paseo/config.json только свои профили (id с префиксом vps-dev-) и своих
+# провайдеров — через `paseo daemon config set`: Paseo сам проверяет файл и
+# применяет его без перезапуска демона, остальное в файле не трогается.
 style_paseo_home: "{{ paseo_home | default('/home/' ~ style_user ~ '/.paseo') }}"
 style_paseo_model: claude-opus-5-5
 style_paseo_mode: bypassPermissions
 
-# Свои провайдеры Paseo — тот же Claude с добавкой, которой у профиля нет.
-# Ревьюеру и исследователю — запрет инструментов правки (disallowedTools
-# Claude Code); Bash остаётся — он нужен для git diff, запросов к рабочему
-# месту и чтения, так что запрет — от ошибки, а не от умысла.
+# Чем провайдер отличается в профиле: модель, режим и свой провайдер для
+# ролей «только чтение» (ниже). Провайдера здесь нет — его профили без модели
+# и режима (умолчания провайдера) и без запрета правки. Claude — модель и
+# режим как у мастера; модель сменилась — правь здесь. Codex — full-access:
+# без вопросов о разрешениях, как bypassPermissions у Claude; ревьюеру его
+# песочницу делает «только чтение» провайдер codex-readonly.
+style_paseo_provider_settings:
+  claude:
+    model: "{{ style_paseo_model }}"
+    modeId: "{{ style_paseo_mode }}"
+    readonly: claude-readonly
+  codex:
+    modeId: full-access
+    readonly: codex-readonly
+
+# Свои провайдеры Paseo — тот же CLI с добавкой, которой у профиля нет:
+# ревьюеру и исследователю — запрет правки средствами самого провайдера.
+# Claude — disallowedTools (Bash остаётся — он нужен для git diff, запросов к
+# рабочему месту и чтения, так что запрет — от ошибки, а не от умысла).
+# Codex — песочница read-only (options.sandbox_mode, схема провайдера Paseo
+# 0.18.2: она сильнее песочницы режима).
 style_paseo_providers:
   claude-readonly:
     extends: claude
     label: Claude — без правки
     description: Claude Code без инструментов правки (Edit, Write, NotebookEdit)
     disallowedTools: [Edit, Write, NotebookEdit]
+  codex-readonly:
+    extends: codex
+    label: Codex — без правки
+    description: Codex в песочнице только для чтения
+    options:
+      sandbox_mode: read-only
 
 # Прежние свои провайдеры — выкатка убирает их из config.json. claude-executor
 # давал исполнителю переменную для хука context-handoff; теперь исполнителя
 # Paseo узнаёт наблюдатель по метке, которую ставит мастер, у любого провайдера.
 style_paseo_providers_retired: [claude-executor]
 
-style_paseo_profiles:
-  # Мастер — обычный claude: правит план, метки исполнителя у него нет.
-  - id: vps-dev-master
+# Роли. id профиля — vps-dev-<роль> у Claude (как было) и
+# vps-dev-<роль>-<провайдер> у остальных; readonly — роли нужен запрет правки.
+style_paseo_roles:
+  # Мастер правит план, метки исполнителя у него нет.
+  - id: master
     name: Мастер
-    provider: claude
     prompt: work-master.md.j2
+    readonly: false
     notes: >-
       Разговор с владельцем: план, раздача работы исполнителям, ревьюерам и
       исследователям, отчёт.
-  - id: vps-dev-executor
+  - id: executor
     name: Исполнитель
-    provider: claude
     prompt: part-executor.md.j2
+    readonly: false
     notes: >-
       Кусок задачи по заданию мастера: код, тесты, коммиты в ветку задачи.
       Запускай в своём worktree (create_workspace) с меткой (labels)
       {"vps-dev.role": "executor"} — по ней наблюдатель напомнит о передаче.
-  - id: vps-dev-reviewer
+  - id: reviewer
     name: Ревьюер
-    provider: claude-readonly
     prompt: part-reviewer.md.j2
+    readonly: true
     notes: >-
       Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,
       решения, объём (дифф), рабочее место.
-  - id: vps-dev-researcher
+  - id: researcher
     name: Исследователь
-    provider: claude-readonly
     prompt: part-researcher.md.j2
+    readonly: true
     notes: >-
       Варианты решения, которое дорого переделать, — с ценой, источниками
       и датами; ничего не правит.
