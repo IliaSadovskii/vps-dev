@@ -1,25 +1,25 @@
 #!/usr/bin/python3 -IS
-"""Хук PostToolBatch Claude Code: исполнителю с большим контекстом — напоминание о передаче.
+"""Передача по порогу контекста: исполнителю с большим контекстом — напоминание.
 
-    context-handoff ПОРОГ ШАГ   (токены; вход хука — JSON на stdin)
+    context-handoff ПОРОГ ШАГ    хук PostToolBatch Claude Code (вход — JSON на stdin)
+    context-handoff paseo ПОРОГ  наблюдатель агентов Paseo (таймер, раз в минуту)
 
 Агент не видит размер своего контекста, а каждый его ход перечитывает контекст
-целиком. Хук берёт размер из журнала агента — usage последней записи
-assistant (input + cache_read + cache_creation) — и с ПОРОГА возвращает
-additionalContext: дойти до устойчивой точки, закоммитить и вернуть мастеру
-сводку передачи с первой строкой «нужен преемник». Повторяет не
-на каждом ходе, а после роста ещё на ШАГ; контекст уменьшился (автосжатие) —
-отсчёт заново. Любая ошибка, нет или кривые аргументы — тихий выход 0: хук не
-должен ломать работу агента.
+целиком. С ПОРОГА исполнитель получает REMINDER: дойти до устойчивой точки,
+закоммитить и вернуть мастеру сводку передачи с первой строкой «нужен
+преемник». Каждому исполнителю — из одного источника (план paseo-process, Р5а):
+- субагенту Claude Code (во входе хука есть agent_id), кроме SILENT_TYPES, —
+  хук. Основной сессии Claude Code хук не напоминает: мастер передачу не
+  делает, исполнителю Paseo пишет наблюдатель;
+- агенту Paseo любого провайдера (Claude, Codex…) с меткой PASEO_LABEL — её
+  ставит мастер при create_agent — наблюдатель. Мастер, ревьюер и
+  исследователь метки не получают.
+Примеры решений — scripts/test-context-handoff.sh и test-context-handoff-paseo.sh.
 
-Кому напоминает (план paseo-process, Р5а):
-- субагенту Claude Code (во входе есть agent_id), кроме SILENT_TYPES;
-- основной сессии исполнителя, запущенного агентом Paseo: профиль
-  «исполнитель» ставит ему через своего провайдера в config.json Paseo
-  переменную ROLE_ENV=executor. Журнал — сам transcript_path, отметка — по
-  session_id. Мастер и ревьюер этой переменной не получают — хук молчит.
-Примеры решений — scripts/test-context-handoff.sh.
-
+Хук. Размер — из журнала субагента: usage последней записи assistant (input +
+cache_read + cache_creation). Повторяет не на каждом ходе, а после роста ещё
+на ШАГ; контекст уменьшился (автосжатие) — отсчёт заново. Любая ошибка, нет
+или кривые аргументы — тихий выход 0: хук не должен ломать работу агента.
 PostToolBatch, а не PostToolUse: срабатывает раз на ход, а не на каждый из
 параллельных вызовов. Проверено вживую на Claude Code 2.1.311: в субагенте во
 входе есть agent_id и agent_type (Explore, Plan, fork, general-purpose…),
@@ -27,9 +27,15 @@ additionalContext доходит до субагента. transcript_path там
 сессии; журнал субагента лежит рядом: <сессия>/subagents/agent-<agent_id>.jsonl.
 Журнал пишется с запаздыванием, и хук может увидеть размер прошлого хода — на
 пороге в сотни тысяч это не важно. Читается только хвост журнала, не больше
-TAIL_LIMIT. Когда уже напоминали — в ~/.cache/context-handoff/<agent_id> или
-session-<session_id>.
+TAIL_LIMIT. Когда уже напоминали — в ~/.cache/context-handoff/<agent_id>.
 Только stdlib, запуск с -I -S: хук зовётся на каждом ходе каждой сессии.
+
+Наблюдатель. Занятый контекст (contextWindowUsedTokens) Paseo знает у любого
+провайдера, но его CLI этого не показывает — список печатает paseo-agent-usage
+(SDK Paseo). Исполнителю в работе или без дела с контекстом от ПОРОГА пишет
+через `paseo send` один раз: отметка paseo-<id> — рядом с отметками хука.
+Как слать — PASEO_BEHAVIOR. Ошибка — в stderr и код 1: её видно в журнале
+службы, а таймер повторит через минуту.
 """
 import json
 import os
@@ -45,8 +51,17 @@ TAIL_LIMIT = 16 * 1024 * 1024
 # ревьюер и исследователь — не исполнители, они доводят свою работу (Р5а).
 SILENT_TYPES = {"Explore", "Plan", "fork", "reviewer", "researcher"}
 
-# Переменная окружения с ролью агента Paseo; её ставит роль style.
-ROLE_ENV = "VPS_DEV_AGENT_ROLE"
+# Метка исполнителя Paseo; ставит мастер при create_agent (work-master.md.j2).
+# Метка, а не провайдер или профиль: одна на Claude, Codex и любой другой
+# провайдер, и её видно в снимке агента.
+PASEO_LABEL = ("vps-dev.role", "executor")
+
+# Как слать напоминание агенту Paseo по его статусу. Ход исполнителя обычно
+# длится всю работу: queue ждал бы его конца, и напоминание пришло бы, когда
+# работа уже сдана. steer вливается в идущий ход и читается на следующем шаге
+# (провайдер без steer прерывает ход и начинает новый с этим сообщением).
+# Без дела — queue: идущего хода нет, сообщение начинает новый.
+PASEO_BEHAVIOR = {"running": "steer", "idle": "queue"}
 
 REMINDER = (
     "context-handoff: твой контекст — {size}k токенов (порог {limit}k){again}. "
@@ -57,13 +72,10 @@ REMINDER = (
 
 
 def journal_path(hook):
-    """Журнал агента и ключ отметки: у субагента — свой файл рядом с журналом
-    сессии, у основной сессии исполнителя — сам журнал сессии."""
-    agent_id = hook.get("agent_id")
-    if agent_id is not None:
-        session_dir = os.path.splitext(hook["transcript_path"])[0]
-        return os.path.join(session_dir, "subagents", f"agent-{agent_id}.jsonl"), agent_id
-    return hook["transcript_path"], "session-" + hook["session_id"]
+    """Журнал субагента — свой файл рядом с журналом сессии — и ключ отметки."""
+    agent_id = hook["agent_id"]
+    session_dir = os.path.splitext(hook["transcript_path"])[0]
+    return os.path.join(session_dir, "subagents", f"agent-{agent_id}.jsonl"), agent_id
 
 
 def safe_id(value):
@@ -161,20 +173,15 @@ def main():
     # Вход читаем целиком первым делом, даже если дальше молчим: иначе
     # пишущая сторона может получить EPIPE.
     raw = sys.stdin.buffer.read()
-    # Дешёвый отсев основной сессии мастера и ревьюера — без разбора JSON
-    # с результатами вызовов.
-    executor = os.environ.get(ROLE_ENV) == "executor"
-    if (b'"agent_id"' not in raw and not executor) or len(sys.argv) != 3:
+    # Дешёвый отсев основных сессий — без разбора JSON с результатами вызовов.
+    if b'"agent_id"' not in raw or len(sys.argv) != 3:
         return
     try:
         limit, step = positive(sys.argv[1]), positive(sys.argv[2])
     except ValueError:
         return
     hook = json.loads(raw)
-    if "agent_id" in hook:
-        if not safe_id(hook["agent_id"]) or hook.get("agent_type") in SILENT_TYPES:
-            return
-    elif not (executor and safe_id(hook.get("session_id"))):
+    if not safe_id(hook.get("agent_id")) or hook.get("agent_type") in SILENT_TYPES:
         return
 
     journal, key = journal_path(hook)
@@ -197,7 +204,76 @@ def main():
     }}, ensure_ascii=False))
 
 
+# ═══ Наблюдатель агентов Paseo ═════════════════════════════════════════════
+
+def paseo_run(*argv):
+    import subprocess
+
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+    if done.returncode != 0:
+        raise RuntimeError(f"{argv[0]} {argv[1]}: {(done.stderr or done.stdout).strip()[:300]}")
+    return done.stdout
+
+
+def paseo_used(agent):
+    """Занятый контекст, если это живой исполнитель Paseo с известным размером, иначе None."""
+    if not isinstance(agent, dict) or not safe_id(agent.get("id")):
+        return None
+    labels = agent.get("labels")
+    if not isinstance(labels, dict) or labels.get(PASEO_LABEL[0]) != PASEO_LABEL[1]:
+        return None
+    if agent.get("archivedAt") or agent.get("status") not in PASEO_BEHAVIOR:
+        return None
+    usage = agent.get("lastUsage")
+    used = usage.get("contextWindowUsedTokens") if isinstance(usage, dict) else None
+    if isinstance(used, bool) or not isinstance(used, (int, float)):
+        return None  # провайдер размер не сообщил — пропуск
+    return int(used)
+
+
+def paseo_main(args):
+    try:
+        limit = positive(args[0] if len(args) == 1 else "")
+    except ValueError:
+        print("использование: context-handoff paseo ПОРОГ", file=sys.stderr)
+        return 2
+    try:
+        listen = json.loads(paseo_run("paseo", "status", "--json"))["listen"]
+        agents = json.loads(paseo_run("paseo-agent-usage", listen))
+        if not isinstance(agents, list):
+            raise ValueError("ждал JSON-массив агентов")
+    except Exception as err:  # noqa: BLE001 — демона нет или ответ не тот
+        print(f"context-handoff paseo: не прочитал агентов: {err}", file=sys.stderr)
+        return 1
+    failed = 0
+    for agent in agents:
+        used = paseo_used(agent)
+        if used is None or used < limit:
+            continue
+        state = os.path.join(STATE_DIR, "paseo-" + agent["id"])
+        if os.path.exists(state):
+            continue
+        behavior = PASEO_BEHAVIOR[agent["status"]]
+        # Отметка до отправки: отправка прошла, а отметка не записалась бы —
+        # писали бы каждую минуту. Отправка не прошла — отметку снимаем, и
+        # следующий прогон попробует снова.
+        remember(state, used)
+        try:
+            paseo_run("paseo", "send", agent["id"], "--behavior", behavior, "--no-wait",
+                      "--prompt", REMINDER.format(size=used // 1000, limit=limit // 1000, again=""))
+        except Exception as err:  # noqa: BLE001
+            os.unlink(state)
+            print(f"context-handoff paseo: {agent['id']}: не отправил: {err}", file=sys.stderr)
+            failed = 1
+            continue
+        print(f"context-handoff paseo: {agent['id']} ({agent.get('provider')}, "
+              f"{used // 1000}k) — напомнил, {behavior}")
+    return failed
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["paseo"]:
+        sys.exit(paseo_main(sys.argv[2:]))
     try:
         main()
     except Exception:  # noqa: BLE001 — хук не должен ломать работу агента

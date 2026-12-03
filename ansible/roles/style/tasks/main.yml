@@ -145,14 +145,29 @@
 
 # ═══ Claude Code: стиль вывода, скиллы, свои хуки, без хуков aoe ═══
 
-- name: Хук передачи по порогу контекста (context-handoff)
-  # Раньше слияния в settings.json: хук ссылается на этот файл.
+- name: Окно автосжатия — целое число токенов от 100000
+  # Claude Code читает число без суффикса как токены, а меньше 100000
+  # поднимает до минимума с предупреждением (документация model-config).
+  ansible.builtin.assert:
+    that:
+      - style_claude_auto_compact_window | string is match('^[0-9]+$')
+      - style_claude_auto_compact_window | int >= 100000
+    fail_msg: >-
+      style_claude_auto_compact_window = {{ style_claude_auto_compact_window }}:
+      нужно целое число токенов не меньше 100000, без суффикса.
+    quiet: true
+
+- name: Передача по порогу контекста — хук и наблюдатель Paseo
+  # Раньше слияния в settings.json: хук ссылается на context-handoff.
+  # paseo-agent-usage — список агентов Paseo с занятым контекстом для
+  # наблюдателя (`context-handoff paseo`, таймер ниже).
   ansible.builtin.copy:
-    src: context-handoff
-    dest: "{{ style_install_dir }}/context-handoff"
+    src: "{{ item }}"
+    dest: "{{ style_install_dir }}/{{ item }}"
     owner: root
     group: root
     mode: '0755'
+  loop: [context-handoff, paseo-agent-usage]
 
 - name: Без прежнего списка сторожа баз
   # Сторож баз снят (план paseo-process, Р6): vps-dev не знает проектов.
@@ -246,11 +261,12 @@
       - "{{ item.path }}"
       - "{{ item.want | to_json }}"
   # Провайдеры Paseo задаёт только целиком (ключи у них свои): чужие —
-  # из файла как есть, свои — заново.
+  # из файла как есть, свои — заново, прежние свои — прочь.
   loop:
     - path: agents.providers
       now: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true) }}"
       want: "{{ (style_paseo_now.agents | default({}, true)).providers | default({}, true)
+                | dict2items | rejectattr('key', 'in', style_paseo_providers_retired) | items2dict
                 | combine(style_paseo_providers) }}"
     - path: daemon.agentProfiles
       now: "{{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([]) }}"
@@ -311,12 +327,25 @@
       {{ style_claude_now | combine({'hooks': hooks})
          if style_claude_now.hooks | default({}, true) else style_claude_now }}
 
-- name: Желаемые outputStyle, autoCompactWindow и skillOverrides
+- name: Без прежнего ключа autoCompactWindow
+  # Его с тем же значением ставила прежняя выкатка; окно теперь задаёт
+  # переменная в env (почему — style_claude_auto_compact_window в defaults),
+  # она и так сильнее, а ключ сбивал бы с толку. Ключ с другим значением —
+  # не наш, остаётся.
+  ansible.builtin.set_fact:
+    style_claude_base: >-
+      {{ style_claude_base | dict2items
+         | rejectattr('key', 'equalto', 'autoCompactWindow') | items2dict }}
+  when: style_claude_base.autoCompactWindow | default(none) == style_claude_auto_compact_window | int
+
+- name: Желаемые outputStyle, окно автосжатия и skillOverrides
+  # Чужие переменные env остаются как были.
   ansible.builtin.set_fact:
     style_claude_want: >-
       {{ style_claude_base | combine({
            'outputStyle': style_claude_output_style,
-           'autoCompactWindow': style_claude_auto_compact_window | int,
+           'env': (style_claude_now.env | default({}, true))
+                  | combine({'CLAUDE_CODE_AUTO_COMPACT_WINDOW': style_claude_auto_compact_window | string}),
            'skillOverrides': (style_claude_now.skillOverrides | default({}))
                              | combine(style_claude_skill_overrides)}) }}
 
@@ -389,7 +418,7 @@
            | combine({'PreToolUse': style_claude_pre_others} if style_claude_pre_others else {})},
            recursive=false) }}
 
-- name: Ключи outputStyle, autoCompactWindow, skillOverrides и свои хуки в settings.json, без хуков aoe
+- name: Ключи outputStyle, env, skillOverrides и свои хуки в settings.json, без хуков aoe
   # Файлом владеет сам Claude Code (тема, уведомления, чужие хуки), поэтому
   # меняем свои ключи, вычищаем хуки aoe и переписываем остальное как было.
   ansible.builtin.copy:
@@ -415,6 +444,42 @@
     path: "{{ style_install_dir }}/{{ item }}"
     state: absent
   loop: [guard-destructive-db, guard-decisions, agent-background, hook-probe]
+
+# ═══ Наблюдатель передачи для агентов Paseo ═════════════════════════
+
+- name: Наблюдатель передачи — служба и таймер
+  # Раз в минуту `context-handoff paseo` пишет исполнителю Paseo с контекстом
+  # от style_context_handoff_limit (почему так — в defaults и в скрипте).
+  ansible.builtin.template:
+    src: "context-handoff-paseo.{{ item }}.j2"
+    dest: "/etc/systemd/system/context-handoff-paseo.{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: [service, timer]
+  register: style_handoff_units
+
+# Намеренно не обработчик: таймер включает следующая задача, обработчик опоздал бы.
+- name: Перечитать systemd, если юниты наблюдателя изменились  # noqa: no-handler
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: style_handoff_units.changed
+
+- name: Есть ли уже таймер наблюдателя
+  # Сухой прогон файл юнита не создаёт, а systemd не умеет включать то,
+  # чего нет.
+  ansible.builtin.stat:
+    path: /etc/systemd/system/context-handoff-paseo.timer
+  register: style_handoff_timer
+  check_mode: false
+  when: ansible_check_mode
+
+- name: Таймер наблюдателя включён
+  ansible.builtin.systemd:
+    name: context-handoff-paseo.timer
+    enabled: true
+    state: started
+  when: not (ansible_check_mode and not (style_handoff_timer.stat.exists | default(false)))
 
 # ═══ Служба ══════════════════════════════════════════════════════════
 

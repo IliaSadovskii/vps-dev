@@ -1,0 +1,13 @@
+# Управляется Ansible: roles/style/templates/context-handoff-paseo.timer.j2
+[Unit]
+Description=Раз в минуту проверять контекст исполнителей Paseo
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+# По умолчанию systemd вправе сдвинуть срабатывание на минуту — проверка
+# шла бы вдвое реже.
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
