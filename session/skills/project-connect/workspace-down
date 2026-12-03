@@ -11,12 +11,21 @@ PROJECT=__PROJECT__                # тот же префикс, что в works
 here=$(pwd -P)
 main=$(cd "${PASEO_SOURCE_CHECKOUT_PATH:-$(git rev-parse --path-format=absolute --git-common-dir)/..}" && pwd -P)
 [ "$here" != "$main" ] || { echo "Это основная папка проекта, не рабочее место задачи — отказ." >&2; exit 1; }
-slug=$(basename "${PASEO_WORKTREE_PATH:-$here}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//' | cut -c1-30)
-[ -n "$slug" ] || { echo "Не вышло имя рабочего места из «$here»." >&2; exit 1; }
-tenant="$PROJECT-$slug"
-main_name=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$main/.env" 2>/dev/null | tail -1) || true
-if [ "$tenant" = "$PROJECT" ] || [ "$tenant" = "$main_name" ]; then
-    echo "Арендатор «$tenant» — это основная папка, отказ." >&2; exit 1
+# Имя арендатора портов и проекта docker: своё пространство «<проект>-ws-»,
+# начало имени копии и хеш её полного пути — у двух копий имена не совпадут.
+slug=$(basename "$here" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | cut -c1-20 | sed 's/^-*//; s/-*$//')
+tenant="$PROJECT-ws-${slug:+$slug-}$(printf '%s' "$here" | sha1sum | cut -c1-6)"
+# Чьё это имя: .env копии и папки, из которых подняты контейнеры с ним.
+own=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -1) || true
+dirs=$(docker ps -a --filter "label=com.docker.compose.project=$tenant" \
+       --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
+if printf '%s\n' "$dirs" | grep -vxqF -e "$here" -e ''; then
+    echo "Проект docker «$tenant» поднят из другой папки — не трогаю." >&2; exit 1
+fi
+
+# Своё — только то, что записано в .env копии или поднято из неё.
+if [ "$own" != "$tenant" ] && [ -z "$dirs" ]; then
+    echo "Рабочего места $tenant здесь нет — убирать нечего."; exit 0
 fi
 
 # Тома — с -v: у рабочего места они свои. Внешние (external) compose не
@@ -24,7 +33,7 @@ fi
 if ports which "$tenant" >/dev/null 2>&1; then
     ports run "$tenant" -- docker compose down -v --remove-orphans
     ports free "$tenant"
-elif [ -f .env ]; then
+else
     docker compose -p "$tenant" down -v --remove-orphans
 fi
 echo "Рабочее место $tenant убрано."
