@@ -93,7 +93,7 @@ audit_one() {
     local raw
     raw="$(docker run --rm --network host "$NMAP_IMAGE" -Pn -T4 \
         "$SCAN_PORTS" "$addr" 2>/dev/null || true)"
-    if ! printf '%s\n' "$raw" | grep -q "^Nmap done: .*1 host up"; then
+    if ! grep -q "^Nmap done: .*1 host up" <<< "$raw"; then
         echo "  ✖ сканирование не дало результата"
         printf '%s\n' "$raw" | tail -3 | sed 's/^/    /'
         PROBLEMS+=("${name}: не удалось просканировать порты"); return 1
