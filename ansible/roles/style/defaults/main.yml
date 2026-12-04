@@ -207,7 +207,7 @@ style_paseo_roles:
     readonly: false
     notes: >-
       Кусок задачи по заданию мастера: код, тесты, коммиты в ветку задачи.
-      Запускай в своём worktree (create_workspace) с меткой (labels)
+      Запускай в рабочем месте задачи (workspaceId мастера) с меткой (labels)
       {"vps-dev.role": "executor"} — по ней наблюдатель напомнит о передаче.
   - id: reviewer
     name: Ревьюер
