@@ -193,7 +193,7 @@ style_paseo_providers_retired: [claude-executor, codex-readonly]
 # Роли. id профиля — vps-dev-<роль> у Claude (как было) и
 # vps-dev-<роль>-<провайдер> у остальных; readonly — роли нужен запрет правки.
 style_paseo_roles:
-  # Мастер правит план, метки исполнителя у него нет.
+  # Мастер из файлов правит и коммитит только план задачи; метки исполнителя у него нет.
   - id: master
     name: Мастер
     prompt: work-master.md.j2
