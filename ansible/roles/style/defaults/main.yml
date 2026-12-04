@@ -193,7 +193,7 @@ style_paseo_providers_retired: [claude-executor, codex-readonly]
 # Роли. id профиля — vps-dev-<роль> у Claude (как было) и
 # vps-dev-<роль>-<провайдер> у остальных; readonly — роли нужен запрет правки.
 style_paseo_roles:
-  # Мастер правит план, метки исполнителя у него нет.
+  # Мастер из файлов правит и коммитит только план задачи; метки исполнителя у него нет.
   - id: master
     name: Мастер
     prompt: work-master.md.j2
@@ -207,7 +207,7 @@ style_paseo_roles:
     readonly: false
     notes: >-
       Кусок задачи по заданию мастера: код, тесты, коммиты в ветку задачи.
-      Запускай в своём worktree (create_workspace) с меткой (labels)
+      Запускай в рабочем месте задачи (workspaceId мастера) с меткой (labels)
       {"vps-dev.role": "executor"} — по ней наблюдатель напомнит о передаче.
   - id: reviewer
     name: Ревьюер
