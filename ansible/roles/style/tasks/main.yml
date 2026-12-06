@@ -289,7 +289,6 @@
            'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider),
            'systemPrompt': lookup('ansible.builtin.template', role.prompt) | trim,
            'notes': role.notes}
-         | combine({'model': tuned.model} if tuned.model is defined else {})
          | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {})] }}
   vars:
     base: "{{ item.0 }}"
@@ -306,10 +305,12 @@
 - name: Профили недоступных провайдеров — оставить как были
   # Прежний свой провайдер в профиле (codex-readonly) выкатка убирает —
   # такой профиль переводим на сам провайдер, чтобы он не ссылался в пустоту.
+  # Модель, прибитую прежней выкаткой, тоже убираем (Р1: моделей в профилях нет).
   ansible.builtin.set_fact:
     style_paseo_profiles_kept: >-
-      {{ style_paseo_profiles_kept + [old | combine({'provider': item.0}
-                                                    if old.provider | default('') in style_paseo_providers_retired else {})] }}
+      {{ style_paseo_profiles_kept + [old | dict2items | rejectattr('key', 'equalto', 'model') | items2dict
+                                      | combine({'provider': item.0}
+                                                if old.provider | default('') in style_paseo_providers_retired else {})] }}
   vars:
     old: >-
       {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
