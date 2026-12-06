@@ -147,6 +147,33 @@
           value: "{{ agents_codex_auto_compact_token_limit }}"
       when: "'codex' in dev_agent_clis"
 
+    # Ключи фич живут в таблице [features]; ключ верхнего уровня
+    # features.<имя> сломал бы TOML, если таблица уже есть. Таблицу
+    # дописываем в конец, только если её нет.
+    - name: В настройках Codex есть таблица [features]
+      ansible.builtin.lineinfile:
+        path: "/home/{{ base_deploy_user }}/.codex/config.toml"
+        regexp: '^\[features\]\s*$'
+        line: '[features]'
+        create: true
+        owner: "{{ base_deploy_user }}"
+        group: "{{ base_deploy_user }}"
+        mode: '0600'
+      when: "'codex' in dev_agent_clis"
+
+    - name: Фичи Codex
+      ansible.builtin.lineinfile:
+        path: "/home/{{ base_deploy_user }}/.codex/config.toml"
+        regexp: '^{{ item.key }}\s*='
+        line: '{{ item.key }} = {{ item.value | string | lower }}'
+        insertafter: '^\[features\]\s*$'
+        create: true
+        owner: "{{ base_deploy_user }}"
+        group: "{{ base_deploy_user }}"
+        mode: '0600'
+      loop: "{{ agents_codex_features | dict2items }}"
+      when: "'codex' in dev_agent_clis"
+
     - name: Чеклист — куда войти человеку
       # Автоматизировать нельзя: свой OAuth в чужом коде запрещён условиями
       # всех провайдеров. Вход — браузером, руками, один раз на машину.
