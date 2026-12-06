@@ -163,7 +163,7 @@ style_paseo_worktrees_root: "{{ diskguard_paseo_dir | default('/projects/.stands
 # без вопросов о разрешениях, как bypassPermissions у Claude; ревьюеру и
 # исследователю Codex права те же, «код не меняешь» — правило в промпте роли:
 # песочница read-only закрыла бы им и разрешённые тесты, gh и запросы к
-# рабочему месту, а Bash у ревьюера Claude открыт.
+# контуру, а Bash у ревьюера Claude открыт.
 style_paseo_provider_settings:
   claude:
     model: "{{ style_paseo_model }}"
@@ -175,7 +175,7 @@ style_paseo_provider_settings:
 # Свои провайдеры Paseo — тот же CLI с добавкой, которой у профиля нет:
 # ревьюеру и исследователю — запрет правки средствами самого провайдера.
 # Есть только у Claude — disallowedTools (Bash остаётся — он нужен для
-# git diff, тестов, запросов к рабочему месту и чтения, так что запрет — от
+# git diff, тестов, запросов к контуру и чтения, так что запрет — от
 # ошибки, а не от умысла).
 style_paseo_providers:
   claude-readonly:
@@ -207,15 +207,15 @@ style_paseo_roles:
     readonly: false
     notes: >-
       Кусок задачи по заданию мастера: код, тесты, коммиты в ветку задачи.
-      Запускай в рабочем месте задачи (workspaceId мастера) с меткой (labels)
-      {"vps-dev.role": "executor"} — по ней наблюдатель напомнит о передаче.
+      Запускай с меткой (labels) {"vps-dev.role": "executor"} — по ней
+      наблюдатель напомнит о передаче.
   - id: reviewer
     name: Ревьюер
     prompt: part-reviewer.md.j2
     readonly: true
     notes: >-
       Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,
-      решения, объём (дифф), рабочее место.
+      решения, объём (дифф), контур.
   - id: researcher
     name: Исследователь
     prompt: part-researcher.md.j2
