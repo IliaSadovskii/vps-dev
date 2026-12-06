@@ -37,6 +37,15 @@ agents_npm_state: latest
 agents_codex_context_window: 1000000
 agents_codex_auto_compact_token_limit: 900000
 
+# Фичи Codex, которые роль включает (`codex features enable`), — имена.
+# default_mode_request_user_input (стадия «under development» в 0.174.0):
+# без неё блокирующий инструмент вопроса request_user_input есть только в
+# режиме Plan, а владелец хочет, чтобы Codex в любом режиме спрашивал им
+# и ждал ответа (решение 2026-12-06). Paseo показывает такой вопрос
+# владельцу и держит ход до ответа.
+agents_codex_features:
+  - default_mode_request_user_input
+
 # Команда первого входа для каждого провайдера — печатается чеклистом
 # в конце роли. Сама роль войти не может: свой OAuth в чужом коде
 # запрещён условиями всех перечисленных провайдеров, входить должен
