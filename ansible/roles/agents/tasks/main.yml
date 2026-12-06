@@ -147,32 +147,48 @@
           value: "{{ agents_codex_auto_compact_token_limit }}"
       when: "'codex' in dev_agent_clis"
 
-    # Ключи фич живут в таблице [features]; ключ верхнего уровня
-    # features.<имя> сломал бы TOML, если таблица уже есть. Таблицу
-    # дописываем в конец, только если её нет.
-    - name: В настройках Codex есть таблица [features]
-      ansible.builtin.lineinfile:
-        path: "/home/{{ base_deploy_user }}/.codex/config.toml"
-        regexp: '^\[features\]\s*$'
-        line: '[features]'
-        create: true
-        owner: "{{ base_deploy_user }}"
-        group: "{{ base_deploy_user }}"
-        mode: '0600'
-      when: "'codex' in dev_agent_clis"
+    # Фичи включает сам Codex (`codex features enable`): он знает, где в
+    # config.toml их таблица, и не путает её с [profiles.<имя>.features].
+    # «Уже включено» — по `codex features list` (последний столбец — true).
+    - name: Какие фичи Codex включены
+      ansible.builtin.command:
+        argv: [codex, features, list]
+      become: true
+      become_user: "{{ base_deploy_user }}"
+      environment:
+        CODEX_HOME: "/home/{{ base_deploy_user }}/.codex"
+      register: agents_codex_features_now
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: "'codex' in dev_agent_clis and agents_codex_features | length > 0"
+
+    - name: Фичу Codex включить нечем — пропускаю
+      ansible.builtin.debug:
+        msg: >-
+          Фичу Codex {{ item }} не включаю:
+          {{ 'её нет в `codex features list`' if agents_codex_features_now.rc | default(1) == 0
+             else '`codex features list` не сработал: '
+                  ~ (agents_codex_features_now.msg | default(agents_codex_features_now.stderr | default('')) | trim)[:200] }}.
+      loop: "{{ agents_codex_features }}"
+      when:
+        - "'codex' in dev_agent_clis"
+        - agents_codex_features_now.rc | default(1) != 0
+          or agents_codex_features_now.stdout is not regex('(?m)^' ~ item ~ '\\s')
 
     - name: Фичи Codex
-      ansible.builtin.lineinfile:
-        path: "/home/{{ base_deploy_user }}/.codex/config.toml"
-        regexp: '^{{ item.key }}\s*='
-        line: '{{ item.key }} = {{ item.value | string | lower }}'
-        insertafter: '^\[features\]\s*$'
-        create: true
-        owner: "{{ base_deploy_user }}"
-        group: "{{ base_deploy_user }}"
-        mode: '0600'
-      loop: "{{ agents_codex_features | dict2items }}"
-      when: "'codex' in dev_agent_clis"
+      ansible.builtin.command:
+        argv: [codex, features, enable, "{{ item }}"]
+      become: true
+      become_user: "{{ base_deploy_user }}"
+      environment:
+        CODEX_HOME: "/home/{{ base_deploy_user }}/.codex"
+      loop: "{{ agents_codex_features }}"
+      changed_when: true
+      when:
+        - "'codex' in dev_agent_clis"
+        - agents_codex_features_now.rc | default(1) == 0
+        - agents_codex_features_now.stdout is regex('(?m)^' ~ item ~ '\\s.*\\sfalse\\s*$')
 
     - name: Чеклист — куда войти человеку
       # Автоматизировать нельзя: свой OAuth в чужом коде запрещён условиями
