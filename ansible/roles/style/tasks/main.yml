@@ -288,8 +288,7 @@
            'name': role.name ~ ' · ' ~ base.label,
            'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider),
            'systemPrompt': lookup('ansible.builtin.template', role.prompt) | trim,
-           'notes': role.notes ~ (' У этого провайдера запрета правки нет — только правило в промпте.'
-                                  if role.readonly and tuned.readonly is not defined else '')}
+           'notes': role.notes}
          | combine({'model': tuned.model} if tuned.model is defined else {})
          | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {})] }}
   vars:
