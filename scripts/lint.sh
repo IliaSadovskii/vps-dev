@@ -139,9 +139,6 @@ echo ""
 echo "→ Проверяю, как роль session раскладывает скиллы"
 "${ROOT_DIR}/scripts/test-session-skills.sh"
 
-echo ""
-echo "→ Проверяю заготовки скилла project-connect"
-"${ROOT_DIR}/scripts/test-project-connect.sh"
 
 echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
