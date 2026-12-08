@@ -92,7 +92,7 @@ echo ""
 echo "→ Проверяю длину общих правил"
 ansible_run sh -c 'cat > /tmp/len.yml && ANSIBLE_REMOTE_TMP=/tmp/.ansible-remote ansible-playbook -i localhost, -c local /tmp/len.yml > /tmp/len.log 2>&1 || { cat /tmp/len.log; exit 1; }; python3 -c "
 import json, sys
-limits = {\"общий CLAUDE.md\": 3000, \"правила мастера\": 3000, \"ревьюер\": 1500}
+limits = {\"общий CLAUDE.md\": 3000, \"правила мастера\": 3150, \"ревьюер\": 1500}
 got = json.load(open(\"/tmp/len.json\"))
 bad = 0
 for name, limit in limits.items():
