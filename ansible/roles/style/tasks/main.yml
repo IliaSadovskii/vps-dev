@@ -353,7 +353,8 @@
       - --home
       - "{{ style_paseo_home }}"
       - "{{ item.path }}"
-      - "{{ item.want | to_json }}"
+      # Без экранирования: предел ядра на один аргумент — 128 КБ, кириллица в \uXXXX втрое длиннее UTF-8.
+      - "{{ item.want | to_json(ensure_ascii=False) }}"
     # В тексте промптов может встретиться $ИМЯ — Ansible по умолчанию
     # подставил бы переменную окружения выкатки, и в профиль ушло бы чужое.
     expand_argument_vars: false
