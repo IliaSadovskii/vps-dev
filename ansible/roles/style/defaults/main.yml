@@ -227,8 +227,8 @@ style_paseo_roles:
     prompt: part-reviewer.md.j2
     readonly: true
     notes: >-
-      Свежий взгляд на кусок или PR, ничего не правит. Задание — цель,
-      решения, объём (дифф), контур.
+      Свежий взгляд на кусок или PR, ничего не правит. Задание — по
+      {{ style_work_dir }}/review.md.
   - id: researcher
     name: Исследователь
     prompt: part-researcher.md.j2
