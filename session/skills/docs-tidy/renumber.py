@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Разовая замена ссылок по проверенной таблице. Запуск из корня проекта."""
+"""Замена и удаление ссылок по проверенной таблице. Запуск из корня проекта."""
 
 import argparse
 import difflib
@@ -22,16 +22,17 @@ def main():
         fields = row.split("\t")
         if len(fields) != 6:
             parser.error(f"TSV:{index}: нужно шесть колонок")
-        plan, path, line, column, old, new = fields
+        source, path, line, column, old, new = fields
         numbers = re.fullmatch(r"Р[1-9][0-9]*(, Р[1-9][0-9]*)*", new)
-        if not plan or not re.search("[0-9]", old) or not numbers:
+        if not source or not re.search("[0-9]", old) or (not numbers and new != "-"):
             parser.error(f"TSV:{index}: нужен источник и точная замена")
         if not all(re.fullmatch(r"[1-9][0-9]*", part) for part in (line, column)):
             parser.error(f"TSV:{index}: строка и столбец считаются с единицы")
         file = Path(path)
         if path not in tracked or not file.is_file() or file.resolve() != file.absolute():
             parser.error(f"TSV:{index}: нужен обычный файл проекта под git — {path}")
-        edits[file].append((int(line) - 1, int(column) - 1, old, new))
+        replacement = "" if new == "-" else new
+        edits[file].append((int(line) - 1, int(column) - 1, old, replacement))
 
     # Сначала проверяем всю таблицу. Справа налево — координаты не сдвигаются,
     # а новый номер не попадает под следующую замену.
