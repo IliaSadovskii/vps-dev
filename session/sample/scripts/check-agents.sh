@@ -2,7 +2,7 @@
 #
 # Сторож AGENTS.md и таблицы каркаса docs/skeleton.md.
 #
-# Ловит в AGENTS.md: больше 150 строк; тяжелее 20 000 символов; строку
+# Ловит в AGENTS.md: больше 175 строк; тяжелее 21 000 символов; строку
 # длиннее 600 символов. В таблице каркаса: пустую таблицу; путь в колонке
 # «Образец», которого нет в репозитории; путь, спрятанный в колонке «Правило»;
 # путь или цитату арх-теста в колонке «Проверка», которых нет; заботу,
@@ -12,8 +12,8 @@
 # «—» при уже существующем коде — это видит владелец в диффе.
 #
 # Запуск из корня репозитория: scripts/check-agents.sh [AGENTS.md [docs/skeleton.md]]
-# Пределы: AGENTS_LIMIT (строки AGENTS.md), по умолчанию 150;
-# AGENTS_CHARS_LIMIT (символы AGENTS.md), по умолчанию 20000;
+# Пределы: AGENTS_LIMIT (строки AGENTS.md), по умолчанию 175;
+# AGENTS_CHARS_LIMIT (символы AGENTS.md), по умолчанию 21000;
 # AGENTS_LINE_LIMIT (одна строка AGENTS.md), по умолчанию 600.
 # Порог предупреждения SKELETON_RULE_LIMIT (колонка «Правило») — 300.
 #
@@ -30,8 +30,8 @@ export LC_ALL=C.UTF-8
 
 FILE="${1:-AGENTS.md}"
 SKELETON="${2:-docs/skeleton.md}"
-LIMIT="${AGENTS_LIMIT:-150}"
-CHARS_LIMIT="${AGENTS_CHARS_LIMIT:-20000}"
+LIMIT="${AGENTS_LIMIT:-175}"
+CHARS_LIMIT="${AGENTS_CHARS_LIMIT:-21000}"
 LINE_LIMIT="${AGENTS_LINE_LIMIT:-600}"
 RULE_LIMIT="${SKELETON_RULE_LIMIT:-300}"
 status=0

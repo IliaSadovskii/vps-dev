@@ -21,3 +21,15 @@ if [[ "$output" != *"src/example:1: Р987654"* ]]; then
     exit 1
 fi
 echo "  ✔ номер без строки в реестре пойман"
+
+# Совпадение строки и координат не разрешает переписывать произвольный код.
+printf '%s\n' 'limit = 10' > src/example
+cp src/example original
+printf 'план\tsrc/example\t1\t1\tlimit = 10\tР2\n' > table.tsv
+if python3 "$sample/../skills/docs-tidy/renumber.py" table.tsv --apply 2>error; then
+    echo "  ✖ принята замена кода вместо ссылки" >&2
+    exit 1
+fi
+grep -qF 'не ссылка на решение' error || { cat error >&2; exit 1; }
+cmp original src/example
+echo "  ✔ перенумерация не трогает произвольный код"
