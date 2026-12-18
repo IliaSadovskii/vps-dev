@@ -91,6 +91,7 @@ PR слоя несёт слой и первый настоящий экран, �
 | `declare(strict_types=1)` везде | `pint.json`, `tests/Arch/ArchitectureTest.php` |
 | миграции только расширяющие: колонка удаляется следующим выпуском | `scripts/check-migrations.sh` |
 | правишь `resources/js/**` — в PR есть браузерный тест | ревью |
+| из кода и тестов ссылайся только на номера реестра `docs/decisions/README.md` (например, `Р4`) | `scripts/check-decisions.sh` |
 
 ## Ловушки
 
