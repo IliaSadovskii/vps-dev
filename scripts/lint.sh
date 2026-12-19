@@ -81,8 +81,7 @@ rm -rf "$shebang_dir"
 [ "$shebang_bad" -eq 0 ] || exit 1
 echo "  ✔ стартуют, файлов: ${shebang_count}"
 
-# Потолки длины общих правил (план paseo-process, Р7): их читает каждый
-# агент в каждом разговоре, и разрастание раньше замечали только глазами.
+# Потолки длины правил: разрастание раньше замечали только глазами.
 # Отрисовывает сам Ansible тем же lookup('template'), что и выкатка, с
 # переменными роли style. Общий CLAUDE.md — оба блока, которые пишет
 # выкатка, с их маркерами, как их склеивает blockinfile; свой текст
@@ -142,6 +141,16 @@ echo "→ Проверяю, как роль session раскладывает с�
 echo ""
 echo "→ Проверяю, что сторож ловит ссылки на номера решений в коде"
 "${ROOT_DIR}/scripts/test-session-decisions.sh"
+
+echo ""
+echo "→ Проверяю ссылки на решения в самом vps-dev"
+(
+    cd "${ROOT_DIR}"
+    session/sample/scripts/check-decisions.sh
+    # В старых комментариях встречались также номера с буквенным суффиксом.
+    DECISIONS_PATTERN='(^|[^[:alnum:]_])[Рр][ -]?[0-9]+[[:alpha:]]([^[:alnum:]_]|$)' \
+        session/sample/scripts/check-decisions.sh
+)
 
 echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Примеры решений хука context-handoff: кому напоминать о передаче, а кому нет
-# (план paseo-process, Р5а). Хук напоминает только субагенту Claude Code;
+# Примеры решений хука context-handoff: кому напоминать о передаче, а кому нет.
+# Хук напоминает только субагенту Claude Code;
 # основной сессии — никогда: мастер передачу не делает, исполнителю Paseo
 # пишет наблюдатель (scripts/test-context-handoff-paseo.sh), и второе
 # напоминание от хука было бы дублем — даже с прежней переменной
@@ -69,7 +69,7 @@ run again - "$(sub a1 general-purpose)" "$limit" "$step"
 usage "$session/subagents/agent-e1.jsonl" 5000
 run silent - "$(sub e1 Explore)" "$limit" "$step"
 run silent - "$(sub e1 fork)" "$limit" "$step"
-# Ревьюер и исследователь — не исполнители: им передача не нужна (Р5а)
+# Ревьюер и исследователь — не исполнители: им передача не нужна
 run silent - "$(sub e1 reviewer)" "$limit" "$step"
 run silent - "$(sub e1 researcher)" "$limit" "$step"
 run silent executor "$(sub e1 reviewer)" "$limit" "$step"
