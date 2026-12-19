@@ -140,7 +140,7 @@ echo "→ Проверяю, как роль session раскладывает с�
 "${ROOT_DIR}/scripts/test-session-skills.sh"
 
 echo ""
-echo "→ Проверяю ссылки из кода на реестр решений"
+echo "→ Проверяю, что сторож ловит ссылки на номера решений в коде"
 "${ROOT_DIR}/scripts/test-session-decisions.sh"
 
 echo ""
