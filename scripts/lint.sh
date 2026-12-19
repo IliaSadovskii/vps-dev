@@ -139,6 +139,9 @@ echo ""
 echo "→ Проверяю, как роль session раскладывает скиллы"
 "${ROOT_DIR}/scripts/test-session-skills.sh"
 
+echo ""
+echo "→ Проверяю, что сторож ловит ссылки на номера решений в коде"
+"${ROOT_DIR}/scripts/test-session-decisions.sh"
 
 echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"
@@ -171,7 +174,8 @@ echo "→ Проверяю, кому из агентов Paseo наблюдат�
 shell_files=()
 while IFS= read -r f; do
     grep -qE '^#!.*(bash|sh)\b' < <(head -n1 "$f") && shell_files+=( "${f#"${ROOT_DIR}/"}" )
-done < <(find "${ROOT_DIR}/scripts" "${ROOT_DIR}/ansible" "${ROOT_DIR}/session/skills" \
+done < <(find "${ROOT_DIR}/scripts" "${ROOT_DIR}/ansible" \
+             "${ROOT_DIR}/session/skills" "${ROOT_DIR}/session/sample/scripts" \
              \( -path '*/session/skills/paseo*' -o -path '*/session/skills/synced' -o -path '*/session/skills/.trash' \) -prune \
              -o -type f ! -name '*.j2' -print | sort)
 

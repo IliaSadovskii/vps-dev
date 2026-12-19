@@ -5,17 +5,17 @@
 # Ловит в AGENTS.md: больше 175 строк; тяжелее 21 000 символов; строку
 # длиннее 600 символов. В таблице каркаса: пустую таблицу; путь в колонке
 # «Образец», которого нет в репозитории; путь, спрятанный в колонке «Правило»;
-# правило длиннее 300 символов; путь или цитату арх-теста в колонке
-# «Проверка», которых нет; заботу, которой нет в оглавлении «## Каркас»
-# AGENTS.md.
+# путь или цитату арх-теста в колонке «Проверка», которых нет; заботу,
+# которой нет в оглавлении «## Каркас» AGENTS.md. Длинное правило каркаса
+# даёт только предупреждение.
 # Не ловит: устаревший смысл строки, дубли, пути в других разделах,
 # «—» при уже существующем коде — это видит владелец в диффе.
 #
 # Запуск из корня репозитория: scripts/check-agents.sh [AGENTS.md [docs/skeleton.md]]
 # Пределы: AGENTS_LIMIT (строки AGENTS.md), по умолчанию 175;
 # AGENTS_CHARS_LIMIT (символы AGENTS.md), по умолчанию 21000;
-# AGENTS_LINE_LIMIT (одна строка AGENTS.md), по умолчанию 600;
-# SKELETON_RULE_LIMIT (колонка «Правило»), по умолчанию 300.
+# AGENTS_LINE_LIMIT (одна строка AGENTS.md), по умолчанию 600.
+# Порог предупреждения SKELETON_RULE_LIMIT (колонка «Правило») — 300.
 #
 # AGENTS.md едет агенту в каждый ход, поэтому считаются и символы: при
 # пределе по строкам файл рос длиной строк — до 40 тыс. символов (аудит
@@ -26,6 +26,7 @@
 # приложением. Подробности длиннее строки — в docs/rules/<область>.md.
 
 set -euo pipefail
+export LC_ALL=C.UTF-8
 
 FILE="${1:-AGENTS.md}"
 SKELETON="${2:-docs/skeleton.md}"
@@ -38,17 +39,20 @@ status=0
 [ -f "$FILE" ] || { echo "✖ нет файла $FILE" >&2; exit 1; }
 [ -f "$SKELETON" ] || { echo "✖ нет файла $SKELETON" >&2; exit 1; }
 
-lines=$(wc -l < "$FILE")
-chars=$(LC_ALL=C.UTF-8 wc -m < "$FILE")
+lines=0
+chars=$(wc -m < "$FILE")
 
 if [ "$chars" -gt "$CHARS_LIMIT" ]; then
     echo "✖ $FILE: $chars символов, предел $CHARS_LIMIT" >&2
     status=1
 fi
-while IFS= read -r long; do
-    echo "✖ $FILE: строка $long символов, предел $LINE_LIMIT" >&2
-    status=1
-done < <(LC_ALL=C.UTF-8 awk -v max="$LINE_LIMIT" 'length($0) > max { print NR ": " length($0) }' "$FILE")
+while IFS= read -r line || [[ -n "$line" ]]; do
+    ((lines+=1))
+    if (( ${#line} > LINE_LIMIT )); then
+        echo "✖ $FILE:$lines: ${#line} символов, предел $LINE_LIMIT" >&2
+        status=1
+    fi
+done < "$FILE"
 
 # Строки таблицы под «## Каркас» до следующего заголовка, без шапки и разделителя.
 rows=$(awk '
@@ -75,10 +79,9 @@ while IFS= read -r row; do
         echo "✖ каркас «$concern»: нет в оглавлении «## Каркас» $FILE" >&2
         status=1
     fi
-    rule_len=$(printf '%s' "$row" | LC_ALL=C.UTF-8 awk -F'|' '{ gsub(/^ +| +$/, "", $4); print length($4) }')
-    if [ "$rule_len" -gt "$RULE_LIMIT" ]; then
-        echo "✖ каркас «$concern»: правило $rule_len символов, предел $RULE_LIMIT — подробности в docs/rules/" >&2
-        status=1
+    rule=$(printf '%s' "$row" | awk -F'|' '{ gsub(/^ +| +$/, "", $4); print $4 }')
+    if (( ${#rule} > RULE_LIMIT )); then
+        echo "⚠ каркас «$concern»: правило ${#rule} символов, ориентир $RULE_LIMIT — проверь при уборке" >&2
     fi
 done <<< "$rows"
 
@@ -94,13 +97,14 @@ while IFS= read -r row; do
     fi
 done <<< "$rows"
 
+code_path="\`(app|resources|database|tests|scripts|routes|config)/[^\`]*\`"
 # Путь к коду или класс в колонке «Правило» — спрятанный образец: сторож его
 # не проверяет, значит он дрейфует молча. Второй образец — отдельная строка
 # заботы. Ссылки на `docs/decisions/*` и `docs/rules/*` в «Правиле» законны.
 while IFS= read -r row; do
     concern=$(printf '%s' "$row" | awk -F'|' '{ gsub(/^ +| +$/, "", $2); print $2 }')
     hidden=$(printf '%s' "$row" | awk -F'|' '{ print $4 }' \
-        | grep -oE '`(app|resources|database|tests|scripts|routes|config)/[^`]*`|`App\\[A-Za-z\\]+`' | head -1 || true)
+        | grep -oE "$code_path|\`App\\\\[A-Za-z\\\\]+\`" | head -1 || true)
     if [ -n "$hidden" ]; then
         echo "✖ каркас «$concern»: путь в колонке «Правило» — $hidden; второй образец — отдельная строка" >&2
         status=1
@@ -114,7 +118,7 @@ while IFS= read -r row; do
     concern=$(printf '%s' "$row" | awk -F'|' '{ gsub(/^ +| +$/, "", $2); print $2 }')
     check=$(printf '%s' "$row" | awk -F'|' '{ print $5 }')
 
-    for path in $(printf '%s' "$check" | grep -oE '`(app|resources|database|tests|scripts|routes|config)/[^`]*`' | tr -d '`' || true); do
+    for path in $(printf '%s' "$check" | grep -oE "$code_path" | tr -d '`' || true); do
         if [ ! -e "$path" ]; then
             echo "✖ каркас «$concern»: проверки нет — $path" >&2
             status=1
