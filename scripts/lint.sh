@@ -81,8 +81,8 @@ rm -rf "$shebang_dir"
 [ "$shebang_bad" -eq 0 ] || exit 1
 echo "  ✔ стартуют, файлов: ${shebang_count}"
 
-# Потолки длины общих правил (план paseo-process, Р7): их читает каждый
-# агент в каждом разговоре, и разрастание раньше замечали только глазами.
+# Потолок поднимает только владелец. Не влезло — сжимай текст:
+# длинные правила занимают контекст в каждой сессии.
 # Отрисовывает сам Ansible тем же lookup('template'), что и выкатка, с
 # переменными роли style. Общий CLAUDE.md — оба блока, которые пишет
 # выкатка, с их маркерами, как их склеивает blockinfile; свой текст
@@ -142,6 +142,22 @@ echo "→ Проверяю, как роль session раскладывает с�
 echo ""
 echo "→ Проверяю, что сторож ловит ссылки на номера решений в коде"
 "${ROOT_DIR}/scripts/test-session-decisions.sh"
+
+echo ""
+echo "→ Проверяю ссылки на решения в самом vps-dev"
+(
+    cd "${ROOT_DIR}"
+    session/sample/scripts/check-decisions.sh
+    # Местные обозначения: номер с буквой, путь, название через дефис
+    # или дата. Слово «план» само по себе бывает и в описаниях подписок.
+    numbered='[Рр][ -]?[0-9]+[[:alpha:]]'
+    paths='asides[/]|session[/]PLAN\.md([^[:alnum:]_]|$)'
+    name='[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)+'
+    date='[0-9]{4}-[0-9]{2}-[0-9]{2}'
+    plan="[Пп]лана?[[:blank:]]+($name|$date)"
+    DECISIONS_PATTERN="(^|[^[:alnum:]_])($paths|($numbered|$plan)([^[:alnum:]_]|$))" \
+        session/sample/scripts/check-decisions.sh
+)
 
 echo ""
 echo "→ Проверяю, кому хук context-handoff напоминает о передаче"

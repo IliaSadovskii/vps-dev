@@ -1,7 +1,7 @@
 ---
-# Скиллы vps-dev для всех CLI агентов: docs-base, docs-skeleton,
+# Скиллы vps-dev для всех CLI агентов: docs-base, docs-skeleton, docs-tidy,
 # project-connect и общие файлы рядом с ними (FORMAT.md, PRINCIPLES.md…);
-# образец файлов проекта — session/sample (план — session/PLAN.md).
+# образец файлов проекта — session/sample.
 #
 # Откуда. Из того, что выкатывается: обвязка присылает session/ вместе с
 # ansible/ в ~/.vps-dev/src (scripts/lib.sh, ansible_pull_run). Правка
