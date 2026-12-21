@@ -30,6 +30,12 @@ all:
           dev_hardware: "4 ядра, 8 ГБ, 80 ГБ диск"
           # Сверен 2026-09-02 по ssh_host_ed25519_key.pub на самой машине.
           dev_host_fingerprint: "SHA256:ikel9bPoT8sYhfX6vQ/xBOywUd6n8Ep3OO9ocUpu9oA"
+        dev-fsn1-3:
+          dev_public_address: 2.31.249.147
+          dev_provider: Hetzner
+          dev_hardware: "CX43 — 8 vCPU, 16 ГБ RAM, 160 ГБ системный диск"
+          # Сверен по диску через Rescue и при строгой проверке ключа SSH.
+          dev_host_fingerprint: "SHA256:Knhg6d1QUX+EZcNWH1gHm0BsDSwUbERHa01t7p34nBs"
 
       vars:
         # ═══ Кто ходит на эти машины ═════════════════════════════════════
