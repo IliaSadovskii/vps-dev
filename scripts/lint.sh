@@ -180,6 +180,10 @@ echo "→ Проверяю вход paseo-agent-usage при пароле у д�
 "${ROOT_DIR}/scripts/test-paseo-agent-usage.sh"
 
 echo ""
+echo "→ Проверяю, что выкатка не затирает ручные настройки профилей Paseo"
+"${ROOT_DIR}/scripts/test-paseo-profiles.sh"
+
+echo ""
 echo "→ Проверяю, кому хук compact-reread напоминает после сжатия"
 "${ROOT_DIR}/scripts/test-compact-reread.sh"
 

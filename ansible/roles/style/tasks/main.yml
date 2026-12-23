@@ -280,17 +280,29 @@
     style_paseo_profiles_ours: []
 
 - name: Свои профили Paseo — каждая роль для каждого провайдера
+  # Профиль уже есть — меняем только имя, промпт и заметки: провайдера,
+  # режим, модель и размышление владелец настраивает в Paseo сам. Умолчания
+  # роли — новому профилю и вместо снятого своего провайдера: на него
+  # профиль ссылался бы в пустоту.
   ansible.builtin.set_fact:
     style_paseo_profiles_ours: >-
-      {{ style_paseo_profiles_ours + [{
-           'id': 'vps-dev-' ~ role.id ~ ('' if base.provider == 'claude' else '-' ~ base.provider),
-           'name': role.name ~ ' · ' ~ base.label,
-           'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider),
-           'systemPrompt': (lookup('ansible.builtin.template', role.prompt) | trim)
-                           ~ (newline ~ extra if extra else ''),
-           'notes': role.notes}
-         | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {})] }}
+      {{ style_paseo_profiles_ours + [
+         (old if old else fresh)
+         | combine(fresh if old.provider | default('') in style_paseo_providers_retired else {})
+         | combine({
+             'name': role.name ~ ' · ' ~ base.label,
+             'systemPrompt': (lookup('ansible.builtin.template', role.prompt) | trim)
+                             ~ (newline ~ extra if extra else ''),
+             'notes': role.notes})] }}
   vars:
+    profile_id: "{{ 'vps-dev-' ~ role.id ~ ('' if base.provider == 'claude' else '-' ~ base.provider) }}"
+    old: >-
+      {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+         | selectattr('id', 'equalto', profile_id) | first | default({}) }}
+    fresh: >-
+      {{ {'id': profile_id,
+          'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider)}
+         | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {}) }}
     base: "{{ item.0 }}"
     role: "{{ item.1 }}"
     tuned: "{{ style_paseo_provider_settings[item.0.provider] | default({}) }}"
@@ -308,12 +320,10 @@
 - name: Профили недоступных провайдеров — оставить как были
   # Прежний свой провайдер в профиле (codex-readonly) выкатка убирает —
   # такой профиль переводим на сам провайдер, чтобы он не ссылался в пустоту.
-  # Модели меняются. Даже в сохранённом профиле не закрепляем старую.
   ansible.builtin.set_fact:
     style_paseo_profiles_kept: >-
-      {{ style_paseo_profiles_kept + [old | dict2items | rejectattr('key', 'equalto', 'model') | items2dict
-                                      | combine({'provider': item.0}
-                                                if old.provider | default('') in style_paseo_providers_retired else {})] }}
+      {{ style_paseo_profiles_kept + [old | combine({'provider': item.0}
+                                                     if old.provider | default('') in style_paseo_providers_retired else {})] }}
   vars:
     old: >-
       {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
@@ -325,7 +335,7 @@
     label: "{{ item.1.name }} · {{ item.0 }}"
 
 - name: Профили Paseo целиком — чужие как есть, свои заново
-  # Свои — по префиксу id vps-dev-: выкатка ставит их заново (промпт мог
+  # Свои — по префиксу id vps-dev-: выкатка собирает их выше (промпт мог
   # поменяться), профили недоступного сейчас провайдера оставляет как были,
   # а профили провайдера, которого больше нет, уходят. Paseo не ответил о
   # провайдерах — заново только те, что собрали; остальные свои остаются,
