@@ -56,7 +56,7 @@
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
-  loop: [review, master, executor]
+  loop: [review, master, executor, reviewer]
 
 - name: Как работать — общие правила для любого агента и проекта
   # Здесь только то, что нужно каждой роли независимо от проекта.
@@ -184,9 +184,11 @@
 
 - name: Свои типы субагентов — ревьюер и исследователь
   # omitClaudeMd: свои правила в теле, остальное в задании.
-  # Так каждая роль грузит только своё. Правила ревьюера и
-  # исследователя — part-reviewer.md.j2 и part-researcher.md.j2: те же
-  # тексты берут профили Paseo (ниже). Чужие файлы в каталоге не трогаем; файл с нашим именем перед заменой сохраняется копией (backup). omitClaudeMd — с
+  # Так каждая роль грузит только своё. Правила ревьюера —
+  # part-reviewer.md.j2, тот же текст в work/reviewer.md; исследователя —
+  # part-researcher.md.j2, его же берёт профиль Paseo (ниже). Чужие файлы в
+  # каталоге не трогаем; файл с нашим именем перед заменой сохраняется
+  # копией (backup). omitClaudeMd — с
   # Claude Code 2.1.271 (code.claude.com/docs/en/sub-agents, прочитано
   # 2026-11-24; на машине 2.1.326).
   ansible.builtin.template:
@@ -336,6 +338,19 @@
           (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
           | rejectattr('id', 'in', style_paseo_profiles_ours | map(attribute='id') | list) | list)
          + style_paseo_profiles_kept + style_paseo_profiles_ours }}
+
+- name: Копия config.json Paseo перед правкой — для отката
+  # Права 0600 и владелец — как у самого файла: в нём хеш пароля.
+  ansible.builtin.copy:
+    src: "{{ style_paseo_home }}/config.json"
+    dest: "{{ style_paseo_home }}/config.json.before-vps-dev"
+    remote_src: true
+    owner: "{{ style_user }}"
+    group: "{{ style_user }}"
+    mode: '0600'
+  when:
+    - style_paseo_config.stat.exists
+    - (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true) != style_paseo_profiles_want
 
 - name: Свои провайдеры, профили и корень копий в config.json Paseo
   # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
@@ -574,6 +589,22 @@
 
 # ═══ Наблюдатель передачи для агентов Paseo ═════════════════════════
 
+- name: Замаскированы ли юниты наблюдателя
+  # При переезде юниты замаскировали (ссылка на /dev/null).
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/context-handoff-paseo.{{ item }}"
+  loop: [service, timer]
+  register: style_handoff_masks
+
+- name: Снять маску с юнитов наблюдателя
+  ansible.builtin.file:
+    path: "{{ item.stat.path }}"
+    state: absent
+  loop: "{{ style_handoff_masks.results | selectattr('stat.lnk_source', 'defined')
+            | selectattr('stat.lnk_source', 'equalto', '/dev/null') | list }}"
+  loop_control:
+    label: "{{ item.stat.path }}"
+
 - name: Наблюдатель передачи — служба и таймер
   # Раз в минуту `context-handoff paseo` пишет исполнителю Paseo с контекстом
   # от style_context_handoff_limit (почему так — в defaults и в скрипте).
@@ -606,7 +637,10 @@
     name: context-handoff-paseo.timer
     enabled: true
     state: started
-  when: not (ansible_check_mode and not (style_handoff_timer.stat.exists | default(false)))
+  # Маску в сухом прогоне тоже никто не снял — включать нечего.
+  when: >-
+    not (ansible_check_mode and (not (style_handoff_timer.stat.exists | default(false))
+                                 or style_handoff_timer.stat.lnk_source | default('') == '/dev/null'))
 
 # ═══ Служба ══════════════════════════════════════════════════════════
 

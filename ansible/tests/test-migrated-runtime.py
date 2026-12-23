@@ -123,13 +123,13 @@ class MigratedRuntimeTest(unittest.TestCase):
 
     def test_only_migrated_host_preserves_conflicting_roles_and_root_lock(self):
         held = ("dockerd", "dockergc", "heartbeat", "ports", "dbclient", "agents", "paseo",
-                "monitor", "style", "browser", "session", "updates")
+                "monitor", "browser", "updates")
         for name in held:
             with self.subTest(role=name):
                 condition = self.roles[name]["when"]
                 self.assertTrue(evaluate(condition, ansible_check_mode=False))
                 self.assertFalse(evaluate(condition, ansible_check_mode=False, dev_preserve_migrated_runtime=True))
-        for name in ("base", "firewall", "bookmarks", "logs", "mail"):
+        for name in ("base", "firewall", "bookmarks", "logs", "mail", "style", "session"):
             self.assertNotIn("dev_preserve_migrated_runtime", str(self.roles[name].get("when", "")))
 
         user = load(ANSIBLE / "roles/base/tasks/user.yml")

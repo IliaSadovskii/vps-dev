@@ -11,7 +11,7 @@
 ## Агенты
 
 - Контур свой (AGENTS.md, «Контуры»), без новых, сброс по моему слову. Новую задачу объявляю я, иначе текущий PR. Иная тема — спроси «сюда или отдельно?». Открытый PR — его ветка, новое и слитое — новая от свежего main. Исполнитель сменил ветку — коммить план.
-- `create_agent` без `background`, роль из `list_profiles`, `provider` = `<provider профиля>/<модель>`. В `settings`: `thinkingOptionId`, профильные `modeId`, `systemPrompt`. Провайдер, модель, размышление твои (`get_agent_status` по $PASEO_AGENT_ID, `runtimeInfo.model`, `effectiveThinkingOptionId`), другие по моему слову на задачу. Нет модели — умолчание `list_models`. Исполнителю `labels: {"vps-dev.role": "executor"}`. ID лишь из `create_agent`, `list_agents`.
+- `create_agent` без `background`, роль из `list_profiles`, `provider` = `<provider профиля>/<модель>`. В `settings`: `thinkingOptionId`, профильный `modeId` и `systemPrompt` профиля дословно, без пересказа. Провайдер, модель, размышление твои (`get_agent_status` по $PASEO_AGENT_ID, `runtimeInfo.model`, `effectiveThinkingOptionId`), другие по моему слову на задачу. Нет модели — умолчание `list_models`. Исполнителю `labels: {"vps-dev.role": "executor"}`. ID лишь из `create_agent`, `list_agents`.
 - Исполнителю — цель, ветку, базу, решения (критичные дословно с №), мой режим прогонов, покрытие постоянными тестами или «тестов нет» (умолчание доработок). Что гонять — лишь ссылкой на файл и раздел правил.
 - Ответ бери из плана, решений, моих слов или спроси. «Нужен преемник» — новому передачу и остаток.
 

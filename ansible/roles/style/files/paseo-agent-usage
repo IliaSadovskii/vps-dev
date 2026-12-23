@@ -2,7 +2,8 @@
 // Агенты Paseo с занятым контекстом — для наблюдателя передачи
 // (`context-handoff paseo`).
 //
-//     paseo-agent-usage АДРЕС    (host:port демона, поле listen из `paseo status --json`)
+//     paseo-agent-usage АДРЕС    (сокет владельца /путь.sock или host:port демона —
+//                                поля ownerEndpoint и listen из `paseo status --json`)
 //
 // Печатает JSON-массив неархивных агентов, и фоновых тоже: id, provider,
 // status, labels, archivedAt, activeTurnId (идущий ход или null), lastUsage
@@ -14,7 +15,9 @@
 // в снимке агента — его отдаёт MCP get_agent_status и публичный SDK
 // @getpaseo/client. SDK берём тот, что стоит внутри пакета CLI: версия
 // совпадает с версией демона, потому что они идут в одном пакете.
-// Пароля у демона нет — границу держит Tailscale (roles/paseo).
+// У демона может стоять пароль (daemon.auth.password): host:port тогда отвечает
+// «Password required». Сокет владельца пароля не спрашивает — его пускают права
+// файла; тем же путём ходит сам CLI, поэтому пароль здесь не нужен и не читается.
 "use strict";
 
 const { createRequire } = require("node:module");
@@ -38,13 +41,14 @@ function which(name) {
 
 async function main() {
   const listen = process.argv[2];
-  if (process.argv.length !== 3 || !/^[\w.:[\]-]+$/.test(listen)) {
-    throw new Error("использование: paseo-agent-usage host:port");
+  if (process.argv.length !== 3 || !/^(\/[\w.\/-]+|[\w.:[\]-]+)$/.test(listen)) {
+    throw new Error("использование: paseo-agent-usage /путь.sock | host:port");
   }
-  const sdk = createRequire(which("paseo")).resolve("@getpaseo/client");
-  const { createPaseoClient } = await import(pathToFileURL(sdk).href);
-  const client = createPaseoClient({
-    url: `ws://${listen}/ws`,
+  const sdk = createRequire(which("paseo")).resolve("@getpaseo/client/node");
+  const { createHostClient } = await import(pathToFileURL(sdk).href);
+  const client = createHostClient(listen.startsWith("/") ? `unix://${listen}` : listen, {
+    clientId: `paseo-agent-usage-${process.pid}`,
+    clientType: "cli",
     reconnect: { enabled: false },
     connectTimeoutMs: 10000,
   });
@@ -53,7 +57,7 @@ async function main() {
   try {
     let cursor;
     do {
-      const res = await client.agents.list({
+      const res = await client.fetchAgents({
         includeBackground: true,
         filter: { includeBackground: true },
         page: { limit: PAGE, ...(cursor ? { cursor } : {}) },
