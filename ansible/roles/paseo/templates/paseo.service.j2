@@ -11,7 +11,12 @@ User={{ base_deploy_user }}
 WorkingDirectory={{ base_projects_dir }}
 # ~/.local/bin первым, как у входа по SSH (~/.profile): systemd его не
 # добавляет, и агенты с панелью PR звали бы /usr/bin/gh мимо личных обёрток.
-Environment=PATH=/home/{{ base_deploy_user }}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
+{% set npm_prefix = agents_npm_prefix | default('/home/' ~ base_deploy_user ~ '/.npm-global') %}
+Environment="PATH=/home/{{ base_deploy_user }}/.local/bin:{{ npm_prefix }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin"
+Environment="NPM_CONFIG_PREFIX={{ npm_prefix }}"
+{% if 'claude' in (dev_agent_clis | default([])) %}
+Environment=DISABLE_AUTOUPDATER=1
+{% endif %}
 # Только loopback: в частную сеть отдаёт ports-web через общий прокси, как
 # и остальные службы машины (см. roles/aoe).
 #

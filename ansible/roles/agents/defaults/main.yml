@@ -21,12 +21,11 @@ agents_npm_packages:
   gemini: "@google/gemini-cli"
   opencode: "opencode-ai"
 
-# Версии пакетов НЕ закрепляем, в отличие от служб машины. У службы риск —
-# автомигрирующая база, которую нельзя откатить; у этих CLI локального
-# состояния с миграциями нет, а разработчик, наоборот, хочет свежую
-# версию своего же инструмента. state: latest — повторный прогон
-# обновит их до текущей, не сломав идемпотентность день в день.
-agents_npm_state: latest
+# Установленными CLI владеет пользователь и обновляет их сам.
+agents_npm_state: present
+agents_npm_prefix: "/home/{{ base_deploy_user }}/.npm-global"
+agents_cli_path: >-
+  /home/{{ base_deploy_user }}/.local/bin:{{ agents_npm_prefix }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 
 # Codex coding clients deliberately start GPT-5.x at 272k even when the
 # server-side model catalogue allows a larger window. Opt into the documented
