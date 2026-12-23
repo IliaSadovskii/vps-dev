@@ -35,8 +35,11 @@ all:
           dev_migrated_services:
             heartbeat: true
             ports: true
-            dockergc: false            # уборка Docker и кэшей
-            diskguard: false
+            # Уборка Docker и кэшей. Включать после разбора старых дублей и
+            # возврата автозапуска контейнеров: сейчас после перезагрузки все
+            # контейнеры остались бы остановленными и через сутки ушли бы.
+            dockergc: false
+            diskguard: false           # без dockergc Docker не чистит
             browser_tabs_sweep: false  # только таймер, без второго браузера
             updates: false
           bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3

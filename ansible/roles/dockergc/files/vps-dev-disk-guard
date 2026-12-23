@@ -5,63 +5,56 @@
 # её проходами: стенд CRM — 3 ГБ слоёв, и три стенда за день съедают запас
 # раньше, чем доходит очередь недельного правила.
 #
-# Каждый час две вещи:
+# Каждый час три вещи:
 #
 #  1. Брошенные копии стендов и репозиториев. Агенты раскладывают вторые
 #     стенды в общий каталог (STANDS_DIRS, по умолчанию /projects/.stands —
 #     правило в справке агентам, machine/ports.md) и по старой привычке в
-#     /tmp, а после задачи забывают убрать. Копия считается брошенной,
-#     когда ВСЁ сразу:
-#       - ни один файл в ней не менялся IDLE_HOURS (node_modules и vendor
-#         не смотрим — они меняются от установки, а не от работы);
+#     /tmp, а после задачи забывают убрать. Саму копию сторож не удаляет
+#     никогда: в ней бывают .env, данные и неотправленные коммиты, и
+#     перебрать все такие случаи нельзя. Удаляет он только то, что ставится
+#     заново, — каталоги с именами из RESTORABLE, в них почти весь объём.
+#     Копия считается брошенной, когда ВСЁ сразу:
+#       - ни один файл в ней не менялся IDLE_HOURS, считая и сами пакеты;
 #       - в её корне нет пометки KEEP_MARKER (.stand-keep): её ставит тот,
 #         кто держит копию долго и намеренно, например полоса контура CRM,
 #         которая может стоять погашенной сутками;
 #       - ни один работающий контейнер не поднят из неё и не подключает
 #         её томом (полоса контура поднимается из папки платформы, а код
-#         берёт из копии), ни один процесс не стоит в ней рабочим каталогом;
-#       - всё её содержимое лежит в git-копиях: она сама или папки внутри
-#         неё. Папку без git или с файлами мимо git сторож не удаляет;
-#       - ни в одной из этих git-копий ничего не теряется: нет
-#         незакоммиченных правок и неотслеживаемых файлов, нет коммитов вне
-#         веток и удалённого репозитория, нет stash у самостоятельного
-#         клона. У worktree коммиты живут в основном репозитории и с копией
-#         не пропадают — если тот сам не внутри удаляемой папки;
-#       - нет дампов и архивов баз. git status не видит файлы из
-#         .gitignore, поэтому их ищем по именам (DUMP, MAYBE_DUMP).
-#     Остальное сторож не трогает никогда — только называет в журнале и в
-#     уведомлении. В /tmp смотрит лишь на каталоги
-#     верхнего уровня с .git: прочий мусор /tmp — забота systemd-tmpfiles.
+#         берёт из копии), ни один процесс не стоит в ней рабочим каталогом.
+#     Каталог из списка удаляется, когда git подтвердил, что он игнорируется
+#     сам, а не вместе с папкой выше (внутри storage/ имя vendor ничего не
+#     значит), и отслеживаемых файлов в нём нет; внутри нет другого
+#     репозитория и точки монтирования. По символическим ссылкам не ходим.
+#     Ошибка или таймаут любой проверки — копия не тронута, причина в журнале.
+#     В /tmp смотрит лишь на каталоги верхнего уровня с .git: прочий мусор
+#     /tmp — забота systemd-tmpfiles.
 #     Копии рабочих мест Paseo (PASEO_DIR, его worktrees.root:
-#     <корень>/<хеш проекта>/<имя>) сторож не сносит никогда: их убирает
-#     сам Paseo при архиве, скриптом проекта вместе с контейнерами и томами
-#     (слияние PR архивирует место само). Сторож только называет их число и
-#     объём в отчёте о заполненном диске. Остальные каталоги STANDS_DIRS —
-#     целиком: группа копий одного окружения живёт и уходит вместе.
-#     После сноса копий зовётся vps-dev-docker-gc: контейнеры снесённой
-#     копии он снимает правилом «осиротевший проект», именованные тома —
-#     нет. Их убирает проект.
+#     <корень>/<хеш проекта>/<имя>) не чистит вовсе: их убирает сам Paseo
+#     при архиве (слияние PR архивирует место само). Сторож только называет
+#     их число и объём в отчёте о заполненном диске.
 #
 #  2. Заполненность корня. Выше THRESHOLD процентов — жёсткий проход: весь кэш
 #     сборки и все образы без контейнеров (`vps-dev-docker-gc --hard`),
 #     кэши npm и npx (`vps-dev-cache-gc`). Именованные тома жёсткий проход
 #     не трогает: заполненный диск — повод перекачать образы, но не терять
-#     базу. Сам сторож тома не удаляет — только зовёт уборку. Владельцу уходит уведомление
-#     в ntfy (тот же канал, что у heartbeat): сколько было, сколько стало,
-#     что убрано. Если и после прохода выше порога — второе уведомление
-#     с крупнейшими каталогами, не чаще NOTIFY_EVERY_HOURS.
+#     базу. Владельцу уходит уведомление в ntfy (тот же канал, что у
+#     heartbeat): сколько было, сколько стало, что убрано. Если и после
+#     прохода выше порога — второе уведомление с крупнейшими каталогами,
+#     не чаще NOTIFY_EVERY_HOURS. Уборка Docker выключена (DOCKERGC) —
+#     прохода нет, только это уведомление.
 #
 #  3. Заполненность томов с данными (DATA_MOUNTS) — только уведомление, не
 #     чаще NOTIFY_EVERY_HOURS: Docker и кэши лежат на корне, уборка том
 #     не освободит, а что на нём лишнее, решает владелец.
 #
-# --dry-run: показать, что снеслось бы, ничего не трогая.
+# --dry-run: показать, что удалилось бы, ничего не трогая.
 
 import json
 import os
 import pwd
-import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -71,6 +64,10 @@ THRESHOLD = int(os.environ.get("DISKGUARD_THRESHOLD_PERCENT", "80"))
 IDLE_HOURS = float(os.environ.get("DISKGUARD_IDLE_HOURS", "24"))
 STANDS_DIRS = os.environ.get("DISKGUARD_STANDS_DIRS", "/projects/.stands").split()
 DATA_MOUNTS = os.environ.get("DISKGUARD_DATA_MOUNTS", "").split()
+DATA_FREE_MIN = int(os.environ.get("DISKGUARD_DATA_FREE_MIN_PERCENT", "15"))
+# Включена ли уборка Docker и кэшей: у неё свой выключатель, и сторож без
+# неё не должен запускать её сам.
+DOCKERGC = os.environ.get("DISKGUARD_DOCKERGC", "0") == "1"
 PASEO_DIR = os.environ.get("DISKGUARD_PASEO_DIR", "")
 TMP_DIR = os.environ.get("DISKGUARD_TMP_DIR", "/tmp")
 DEPLOY_USER = os.environ.get("DISKGUARD_DEPLOY_USER", "dev")
@@ -81,22 +78,57 @@ BIN_DIR = os.environ.get("DISKGUARD_BIN_DIR", "/usr/local/bin")
 LOG_FILE = os.environ.get("DISKGUARD_LOG_FILE", "/var/lib/vps-dev/dockergc/diskguard.log")
 STATE_FILE = os.path.join(os.path.dirname(LOG_FILE), "diskguard.json")
 DRY_RUN = "--dry-run" in sys.argv
-DEPLOY_UID = pwd.getpwnam(DEPLOY_USER).pw_uid
-SKIP_SCAN = ("node_modules", "vendor")
+DEPLOY = pwd.getpwnam(DEPLOY_USER)
 KEEP_MARKER = ".stand-keep"
-PACKED = r"(\.(gz|zst|xz|bz2|lz4|zip))"
-# Дамп или каталог базы — держит папку, даже если записан в git.
-DUMP = re.compile(rf"\.(dump|pgdump|rdb){PACKED}?$|\.sql{PACKED}$|^(toc\.dat|PG_VERSION)$", re.I)
-# Может быть и дампом, и обычным файлом проекта (миграция, архив с
-# картинками) — держит папку, только если в git его нет.
-MAYBE_DUMP = re.compile(rf"\.(sql|bak|db|sqlite3?)$|\.tar{PACKED}?$|\.(tgz|zip|7z)$", re.I)
+# Только то, что ставится или собирается заново одной командой проекта. dist
+# и build сюда нельзя: в них бывает и написанное руками.
+RESTORABLE = {"node_modules", "vendor", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
+              ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+TIMEOUT = float(os.environ.get("DISKGUARD_TIMEOUT_SECONDS", "60"))
+SCAN_TIMEOUT = 10 * TIMEOUT   # обход дерева: find, du
+CLEAN_TIMEOUT = 60 * TIMEOUT  # жёсткий проход уборки Docker
 
 
-def sh(*args, user=None):
-    if user:
-        args = ("runuser", "-u", user, "--", *args)
-    # surrogateescape: имя файла не в UTF-8 не должно ронять проход.
-    return subprocess.run(list(args), capture_output=True, text=True, errors="surrogateescape")
+class Unsure(Exception):
+    """Проверка не дала ответа: копию не трогаем."""
+
+
+def sh(*args, user=None, timeout=TIMEOUT, stdin=""):
+    """Внешняя команда. Не запустилась или не успела — Unsure."""
+    extra = {}
+    if user and os.geteuid() == 0:
+        extra = {"user": user.pw_uid, "group": user.pw_gid, "extra_groups": os.getgrouplist(user.pw_name, user.pw_gid)}
+    env = dict(os.environ, LC_ALL="C.UTF-8", **({"HOME": user.pw_dir} if user else {}))
+    try:
+        # Своя группа процессов: по таймауту уходят и дети команды, иначе они
+        # держали бы её вывод открытым. surrogateescape: имя файла не в UTF-8
+        # не должно ронять проход.
+        proc = subprocess.Popen(list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="surrogateescape",
+                                start_new_session=True, env=env, **extra)
+    except OSError as e:
+        raise Unsure(f"{args[0]} не запустился: {e}") from e
+    try:
+        out, err = proc.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # завис в ядре — не ждём и его
+        raise Unsure(f"{args[0]} не ответил за {timeout:.0f} с") from e
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def checked(*args, ok=(0,), **kwargs):
+    res = sh(*args, **kwargs)
+    if res.returncode not in ok:
+        raise Unsure(f"{args[0]}: ошибка {res.returncode}: {res.stderr.strip()[-200:]}")
+    return res.stdout
+
+
+def printable(text):
+    return text.encode(errors="replace").decode()
 
 
 def usage(path="/"):
@@ -113,20 +145,15 @@ def gb(n):
 
 
 def du(path):
-    res = sh("du", "-sxb", path)
     try:
-        return int(res.stdout.split()[0])
-    except (IndexError, ValueError):
+        return int(sh("du", "-sxb", path, timeout=SCAN_TIMEOUT).stdout.split()[0])
+    except (IndexError, ValueError, Unsure):
         return 0
 
 
 def recently_touched(path):
-    prune = []
-    for name in SKIP_SCAN:
-        prune += ["-name", name, "-o"]
-    cmd = ["find", path, "-xdev", "(", *prune[:-1], ")", "-prune", "-o",
-           "-mmin", f"-{int(IDLE_HOURS * 60)}", "-print", "-quit"]
-    return bool(subprocess.run(cmd, capture_output=True, text=True).stdout.strip())
+    return bool(checked("find", path, "-xdev", "-mmin", f"-{int(IDLE_HOURS * 60)}", "-print", "-quit",
+                        timeout=SCAN_TIMEOUT))
 
 
 def busy_paths():
@@ -135,103 +162,110 @@ def busy_paths():
         if pid.isdigit():
             try:
                 paths.add(os.readlink(f"/proc/{pid}/cwd"))
-            except OSError:
-                pass
+            except (FileNotFoundError, ProcessLookupError):
+                pass  # процесс уже завершился
     return paths
 
 
 def running_workdirs():
-    ids = sh("docker", "ps", "-q").stdout.split()
+    ids = checked("docker", "ps", "-q").split()
     if not ids:
         return set()
-    data = json.loads(sh("docker", "inspect", *ids).stdout or "[]")
+    data = json.loads(checked("docker", "inspect", *ids))
     dirs = {((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project.working_dir") for c in data}
     dirs |= {m.get("Source") for c in data for m in c.get("Mounts") or [] if m.get("Type") == "bind"}
-    return dirs - {None, ""}
+    return {os.path.realpath(d) for d in dirs if d}
+
+
+def mount_points():
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        points = {line.split()[4] for line in f}
+    for code, char in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")):
+        points = {p.replace(code, char) for p in points}
+    return points
 
 
 def inside(child, parent):
     return child == parent or child.startswith(parent.rstrip("/") + "/")
 
 
-def git_in(path, *args):
+def git_in(repo, *args, **kwargs):
     # .git копии могут писать контейнеры проекта (том .:/app), а git читает
-    # из .git/config команды и сам их запускает. Отключаем то, что status и
-    # остальные вызовы ниже исполнили бы: fsmonitor, хуки (post-index-change
-    # при обновлении индекса) и саму запись индекса. Фильтры из .gitattributes
-    # так не закрываются — остаток риска, принятый 26.10.2026.
-    return sh("git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-              "-c", "core.hooksPath=/dev/null", "-C", path, *args, user=DEPLOY_USER)
+    # из .git/config команды и сам их запускает. Отключаем fsmonitor, хуки и
+    # запись индекса. Замечание в stderr при коде 0 — тоже не ответ: так git
+    # сообщает о папке, которую не смог прочитать.
+    res = sh("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-C", repo, *args, user=DEPLOY, **kwargs)
+    if res.returncode not in (0, 1) or res.stderr.strip():
+        raise Unsure(f"git {args[0]}: {res.stderr.strip()[-200:] or res.returncode}")
+    return res
 
 
-def git_common_dir(repo):
-    res = git_in(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    return os.path.realpath(res.stdout.rstrip("\n")) if res.returncode == 0 else ""
+def fail(error):
+    raise error
 
 
-def git_unsaved(repo, root):
-    """Почему git-копию repo нельзя сносить вместе с папкой root (пустая строка — можно)."""
-    top = git_in(repo, "rev-parse", "--show-toplevel")
-    common = git_common_dir(repo)
-    # Повреждённый .git: git молча нашёл бы репозиторий уровнем выше.
-    if top.returncode != 0 or not common or os.path.realpath(top.stdout.rstrip("\n")) != os.path.realpath(repo):
-        return "git не читается"
-    status = git_in(repo, "status", "--porcelain")
-    if status.returncode != 0:
-        return "git не читается"
-    if status.stdout.strip():
-        return "незакоммиченные правки"
-    if (not git_in(repo, "branch", "-a", "--contains", "HEAD").stdout.strip()
-            and git_in(repo, "rev-parse", "HEAD").returncode == 0):
-        return "коммиты вне веток"
-    if inside(common, os.path.realpath(root)):  # репозиторий уходит вместе с папкой
-        if git_in(repo, "log", "--branches", "--not", "--remotes", "-1", "--format=%h").stdout.strip():
-            return "коммиты не отправлены"
-        if git_in(repo, "stash", "list").stdout.strip():
-            return "есть stash"
-    return ""
-
-
-def keep_reason(path):
-    """Почему папку нельзя сносить (пустая строка — можно) и git-копии в ней."""
-    owner, repos, loose, dump, maybe, errors = {}, [], "", "", {}, []
-    for root, dirs, files in os.walk(path, onerror=errors.append):
+def find_restorable(path, mounts):
+    """Каталоги из RESTORABLE по git-копиям внутри path: {копия: [каталоги]}."""
+    owner, found = {}, {}
+    for root, dirs, files in os.walk(path, onerror=fail):
         repo = owner.pop(root, None)
         if ".git" in dirs or ".git" in files:
             repo = root
-            repos.append(repo)
-            if ".git" in dirs:
-                dirs.remove(".git")
+        # Ссылки на каталоги os.walk тоже кладёт в dirs.
+        real = [d for d in dirs if d != ".git" and not os.path.islink(os.path.join(root, d))
+                and os.path.join(root, d) not in mounts]
+        dirs[:] = [d for d in real if d not in RESTORABLE]
         for name in dirs:
             owner[os.path.join(root, name)] = repo
-        if repo is None:
-            loose = loose or next((os.path.join(root, f) for f in files), "")
-        elif set(SKIP_SCAN) & set(os.path.relpath(root, repo).split(os.sep)):
-            continue  # пакеты: свои .sql и архивы ставятся заново
-        for name in files:
-            if DUMP.search(name):
-                dump = dump or os.path.join(root, name)
-            elif repo is not None and MAYBE_DUMP.search(name):
-                maybe.setdefault(repo, []).append(os.path.join(root, name))
-    if errors:
-        return "папка не читается целиком", repos
-    if not repos:
-        return "не git-копия", repos
-    if dump:
-        return f"дамп или база: {os.path.relpath(dump, path)}", repos
-    if loose:
-        return f"есть файлы вне git: {os.path.relpath(loose, path)}", repos
-    for repo in repos:
-        where = "" if repo == path else f" в {os.path.relpath(repo, path)}"
-        reason = git_unsaved(repo, path)
-        if reason:
-            return reason + where, repos
-        if repo in maybe:
-            tracked = set(git_in(repo, "ls-files", "-z").stdout.split("\0"))
-            for file in maybe[repo]:
-                if os.path.relpath(file, repo) not in tracked:
-                    return f"возможный дамп или архив не в git: {os.path.relpath(file, path)}", repos
-    return "", repos
+        if repo:
+            found.setdefault(repo, []).extend(os.path.join(root, d) for d in real if d in RESTORABLE)
+    return {repo: targets for repo, targets in found.items() if targets}
+
+
+def confirmed(repo, targets):
+    """Те из targets, что git игнорирует сами по себе и без отслеживаемых файлов."""
+    # Повреждённый .git: git молча нашёл бы репозиторий уровнем выше.
+    top = git_in(repo, "rev-parse", "--show-toplevel")
+    if top.returncode or os.path.realpath(top.stdout.rstrip("\n")) != os.path.realpath(repo):
+        raise Unsure("git видит не эту копию")
+    names = {t: os.path.relpath(t, repo) for t in targets}
+    parents = {os.path.dirname(n) for n in names.values()} - {""}
+    ignored = set(git_in(repo, "check-ignore", "-z", "--stdin",
+                         stdin="\0".join(sorted(set(names.values()) | parents))).stdout.split("\0")) - {""}
+    listed = git_in(repo, "ls-files", "-z")
+    if listed.returncode:
+        raise Unsure("git ls-files не ответил")
+    tracked = set()
+    for file in listed.stdout.split("\0"):
+        while file:
+            tracked.add(file)
+            file = os.path.dirname(file)
+    return [t for t, n in names.items() if n in ignored and os.path.dirname(n) not in ignored and n not in tracked]
+
+
+def holds_foreign(target, mounts):
+    """Внутри другой репозиторий (обычный или bare) или точка монтирования."""
+    if any(inside(m, target) for m in mounts):
+        return True
+    for _, dirs, files in os.walk(target, onerror=fail):
+        if ".git" in dirs or ".git" in files or ("HEAD" in files and {"objects", "refs"} <= set(dirs)):
+            return True
+    return False
+
+
+def remove_tree(target):
+    # От корня по одному звену без перехода по ссылкам: подменённая по дороге
+    # папка не уведёт удаление от root в чужое место.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in os.path.dirname(target).strip("/").split("/"):
+            up, fd = fd, os.open(part, flags, dir_fd=fd)
+            os.close(up)
+        shutil.rmtree(os.path.basename(target), dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def subdirs(base):
@@ -250,77 +284,95 @@ def paseo_copies():
 
 def candidates():
     paseo = os.path.realpath(PASEO_DIR) if PASEO_DIR else ""
-    for base in STANDS_DIRS:
+    for base in map(os.path.realpath, STANDS_DIRS):
         for path in subdirs(base):
             if os.path.realpath(path) != paseo:
                 yield path
-    if os.path.isdir(TMP_DIR):
-        for name in sorted(os.listdir(TMP_DIR)):
-            path = os.path.join(TMP_DIR, name)
-            if (os.path.isdir(path) and not os.path.islink(path)
-                    and os.path.exists(os.path.join(path, ".git"))
-                    and os.stat(path).st_uid == DEPLOY_UID):
-                yield path
+    for path in subdirs(os.path.realpath(TMP_DIR)):
+        if os.path.exists(os.path.join(path, ".git")) and os.stat(path).st_uid == DEPLOY.pw_uid:
+            yield path
 
 
-def sweep_stands(report):
-    busy = busy_paths()
-    workdirs = running_workdirs()
-    removed, kept, freed = [], [], 0
-    for path in candidates():
-        if os.path.exists(os.path.join(path, KEEP_MARKER)):
-            continue
-        if any(inside(p, path) for p in busy) or any(inside(w, path) for w in workdirs):
-            continue
-        if recently_touched(path):
-            continue
-        reason, repos = keep_reason(path)
-        if reason:
-            kept.append(f"{path} ({reason})".encode(errors="replace").decode())
-            continue
-        # Основные репозитории вне папки: в них останутся записи о worktree.
-        commons = {git_common_dir(repo) for repo in repos}
-        commons = {c for c in commons if c and not inside(c, os.path.realpath(path))}
-        size = du(path)
+def is_busy(path):
+    return any(inside(p, path) for p in busy_paths() | running_workdirs())
+
+
+def clean_copy(path):
+    """Убрать восстановимое из одной брошенной копии: [(каталог, байты)]."""
+    if os.path.lexists(os.path.join(path, KEEP_MARKER)) or recently_touched(path):
+        return []
+    mounts = mount_points()
+    targets = [t for repo, found in find_restorable(path, mounts).items() for t in confirmed(repo, found)
+               if not holds_foreign(t, mounts)]
+    # Занятость — последней: проверки выше на большой копии идут минутами.
+    if not targets or is_busy(path):
+        return []
+    done = []
+    for target in targets:
+        size = du(target)
         if DRY_RUN:
-            print(f"(dry-run) rm -rf {path}  # {gb(size)}")
+            print(printable(f"(dry-run) rm -rf {target}  # {gb(size)}"))
         else:
-            shutil.rmtree(path, ignore_errors=True)
-            for common in sorted(commons):
-                # Запись о worktree в основном репозитории — иначе git
-                # считал бы его живым и не дал бы взять ту же ветку.
-                sh("git", "--git-dir", common, "worktree", "prune", user=DEPLOY_USER)
-        removed.append(f"{path} {gb(size)}")
-        freed += size
-    if removed:
-        report.append(f"брошенные копии (не тронуты {IDLE_HOURS:.0f} ч, в git ничего не теряется), {gb(freed)}: " + ", ".join(removed))
-    return bool(removed), kept
+            remove_tree(target)
+        done.append((target, size))
+    return done
+
+
+def clean_copies(report):
+    cleaned = []
+    freed = 0
+    for path in candidates():
+        try:
+            done = clean_copy(path)
+        except (Unsure, OSError, ValueError) as e:
+            report.append(printable(f"копия {path} не тронута или убрана не до конца: {e}"))
+            continue
+        if done:
+            size = sum(s for _, s in done)
+            names = sorted({os.path.basename(t) for t, _ in done})
+            cleaned.append(printable(f"{path} ({', '.join(names)}) {gb(size)}"))
+            freed += size
+    if cleaned:
+        report.append(f"восстановимое в брошенных копиях (не тронуты {IDLE_HOURS:.0f} ч), {gb(freed)}: "
+                      + ", ".join(cleaned))
 
 
 def call(script, *args):
     cmd = [os.path.join(BIN_DIR, script), *args] + (["--dry-run"] if DRY_RUN else [])
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = sh(*cmd, timeout=CLEAN_TIMEOUT)
+    except Unsure as e:
+        return [str(e)]
     return [l for l in res.stdout.splitlines() if l.strip() and not l.startswith("(dry-run)")] + (
         [f"{script}: ошибка {res.returncode}: {res.stderr.strip()[-300:]}"] if res.returncode else [])
 
 
 def top_dirs():
-    res = subprocess.run("du -xh --max-depth=2 / 2>/dev/null | sort -rh | sed -n '2,9p'",
-                         shell=True, capture_output=True, text=True)
-    return "; ".join(" ".join(l.split()) for l in res.stdout.splitlines())
+    try:
+        out = sh("du", "-xh", "--max-depth=2", "/", timeout=SCAN_TIMEOUT).stdout
+        out = sh("sort", "-rh", stdin=out).stdout
+    except Unsure as e:
+        return str(e)
+    return "; ".join(" ".join(l.split()) for l in out.splitlines()[1:9])
 
 
 def notify(title, body, priority="default"):
+    """Отправить; False — не доставлено, повторить в следующий проход."""
     if DRY_RUN:
         print(f"(dry-run) ntfy: {title} — {body.splitlines()[0][:200]}")
-        return
+        return True
     if not NTFY_URL:
-        return
-    res = subprocess.run(["curl", "-fsS", "-m", "10", "--retry", "3",
-                          "-H", f"Title: {title}", "-H", f"Priority: {priority}", "-H", "Tags: floppy_disk",
-                          "-d", body, NTFY_URL], capture_output=True, text=True)
-    if res.returncode:
-        print(f"уведомление не доставлено: {res.stderr.strip()}", file=sys.stderr)
+        return True
+    try:
+        res = sh("curl", "-fsS", "-m", "10", "--retry", "3",
+                 "-H", f"Title: {title}", "-H", f"Priority: {priority}", "-H", "Tags: floppy_disk",
+                 "-d", body, NTFY_URL)
+        error = res.stderr.strip() if res.returncode else ""
+    except Unsure as e:
+        error = str(e)
+    if error:
+        print(f"уведомление не доставлено: {error}", file=sys.stderr)
+    return not error
 
 
 def load_state():
@@ -339,15 +391,15 @@ def watch_data_mounts(state, report):
             text = f"том {mount} не смонтирован"
         else:
             percent, free = usage(mount)
-            if percent < THRESHOLD:
+            if 100 - percent >= DATA_FREE_MIN:
                 notified.pop(mount, None)
                 continue
-            text = f"том {mount} занят на {percent}% (порог {THRESHOLD}%), свободно {gb(free)}"
+            text = f"на томе {mount} осталось {100 - percent}% (порог {DATA_FREE_MIN}%), {gb(free)}"
         if time.time() - notified.get(mount, 0) >= NOTIFY_EVERY_H * 3600:
             report.append(text)
-            notify(f"{HOST}: {text}", "Сторож том с данными не чистит: что на нём лишнее, решает владелец.",
-                   priority="high")
-            notified[mount] = time.time()
+            if notify(f"{HOST}: {text}", "Сторож том с данными не чистит: что на нём лишнее, решает владелец.",
+                      priority="high"):
+                notified[mount] = time.time()
 
 
 def main():
@@ -355,22 +407,17 @@ def main():
     state = load_state()
     before, free_before = usage()
 
-    swept, kept = sweep_stands(report)
-    if swept:
-        report += call("vps-dev-docker-gc")
-
+    clean_copies(report)
     hard = before >= THRESHOLD
-    # Оставленные копии называем, только когда есть о чём говорить и так:
-    # иначе одна и та же строка ложилась бы в журнал каждый час.
-    if kept and (swept or hard or DRY_RUN):
-        report.append("копии давно не тронуты, но сносить их нельзя — оставлены: " + ", ".join(kept))
     if hard or DRY_RUN:
         copies = list(paseo_copies())
         if copies:
             report.append(f"копии рабочих мест Paseo: {len(copies)}, {gb(sum(du(p) for p in copies))} — "
                           "не тронуты, их убирает Paseo при архиве")
     if hard:
-        report.append(f"диск занят на {before}% (порог {THRESHOLD}%) — жёсткий проход")
+        report.append(f"диск занят на {before}% (порог {THRESHOLD}%) — "
+                      + ("жёсткий проход" if DOCKERGC else "уборка Docker выключена, прохода нет"))
+    if hard and DOCKERGC:
         report += call("vps-dev-docker-gc", "--hard")
         report += call("vps-dev-cache-gc")
 
@@ -379,12 +426,14 @@ def main():
 
     if hard:
         body = f"Было {before}%, стало {after}%, освобождено {gb(freed)}.\n" + "\n".join(report)
-        notify(f"{HOST}: диск {before}% → {after}%", body)
+        if DOCKERGC:
+            notify(f"{HOST}: диск {before}% → {after}%", body)
         if after >= THRESHOLD:
             last = state.get("still_full_notified", 0)
             if time.time() - last >= NOTIFY_EVERY_H * 3600:
                 notify(f"{HOST}: диск {after}% и сам не освобождается",
-                       "Уборка сделала всё, что можно без данных стендов. Крупнейшее: " + top_dirs(),
+                       ("Уборка сделала всё, что можно без данных стендов." if DOCKERGC else
+                        "Уборка Docker и кэшей выключена.") + " Крупнейшее: " + top_dirs(),
                        priority="high")
                 state["still_full_notified"] = time.time()
 
@@ -393,13 +442,13 @@ def main():
     for line in report:
         print(line)
     if DRY_RUN:
-        print(f"диск сейчас {before}%, порог {THRESHOLD}% — жёсткий проход {'был бы' if hard else 'не нужен'}")
+        print(f"диск сейчас {before}%, порог {THRESHOLD}% — жёсткий проход {'был бы' if hard and DOCKERGC else 'выключен' if hard else 'не нужен'}")
         return
     os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
     with open(STATE_FILE + ".new", "w", encoding="utf-8") as f:
         json.dump(state, f)
     os.replace(STATE_FILE + ".new", STATE_FILE)
-    # Тихий час (ничего не снесено, ниже порога) в журнал не пишется: иначе
+    # Тихий час (ничего не удалено, ниже порога) в журнал не пишется: иначе
     # 24 пустые строки в день заглушили бы те, ради которых журнал ведётся.
     if report:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")

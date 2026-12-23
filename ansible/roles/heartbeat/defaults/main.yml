@@ -25,7 +25,11 @@ heartbeat_interval: "5min"
 # перестанет запускаться.
 heartbeat_disk_free_min_percent: 10
 
-# Тома с данными помимо корня: тот же порог, и ещё — смонтированы ли.
+# Тома с данными помимо корня: свой порог и проверка, что смонтированы. О
+# корне heartbeat напоминает каждый проход, о томе — раз в столько часов.
+heartbeat_data_free_min_percent: 15
+heartbeat_data_repeat_hours: 6
+heartbeat_state_dir: /var/lib/vps-dev/heartbeat
 heartbeat_data_mounts: "{{ [dev_migrated_volume.mountpoint] if dev_migrated_volume is defined else [] }}"
 
 # Ключевые службы, без которых машина фактически не работает по назначению.
