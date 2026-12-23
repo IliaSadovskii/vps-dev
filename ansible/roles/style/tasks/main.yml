@@ -154,8 +154,9 @@
       нужно целое число токенов не меньше 100000, без суффикса.
     quiet: true
 
-- name: Передача по порогу контекста — хук и наблюдатель Paseo
-  # Раньше слияния в settings.json: хук ссылается на context-handoff.
+- name: Передача по порогу контекста — хук и наблюдатель Paseo; напоминание после сжатия
+  # Раньше слияния в settings.json: хуки ссылаются на context-handoff и
+  # compact-reread.
   # paseo-agent-usage — список агентов Paseo с занятым контекстом для
   # наблюдателя (`context-handoff paseo`, таймер ниже).
   ansible.builtin.copy:
@@ -164,7 +165,7 @@
     owner: root
     group: root
     mode: '0755'
-  loop: [context-handoff, paseo-agent-usage]
+  loop: [context-handoff, paseo-agent-usage, compact-reread]
 
 - name: Без прежнего списка сторожа баз
   # Машина не знает, какие базы ценны. Списков проектов не ведём.
@@ -480,6 +481,37 @@
           command: >-
             {{ style_install_dir }}/context-handoff
             {{ style_context_handoff_limit | int }} {{ style_context_handoff_step | int }}
+          timeout: 10
+
+- name: Чужие группы хуков SessionStart — начать с пустого
+  # Так же, как PostToolBatch выше: своя группа — matcher compact и ровно
+  # один хук с командой от пути compact-reread и пробела; её ставим заново
+  # в конец, чужие остаются как были. Почему хук — docstring скрипта.
+  ansible.builtin.set_fact:
+    style_claude_start_others: []
+
+- name: Чужие группы хуков SessionStart
+  ansible.builtin.set_fact:
+    style_claude_start_others: "{{ style_claude_start_others + [item] }}"
+  loop: "{{ (style_claude_want.hooks | default({}, true)).SessionStart | default([], true) }}"
+  loop_control:
+    label: "{{ item | to_json | truncate(80) }}"
+  when: >-
+    not ((item.hooks | default([], true) | length) == 1
+         and ((item.hooks | default([], true) | first).command | default('', true) | string)
+             .startswith(style_install_dir ~ '/compact-reread '))
+
+- name: Желаемый хук compact-reread в SessionStart
+  ansible.builtin.set_fact:
+    style_claude_want: >-
+      {{ style_claude_want | combine({'hooks': (style_claude_want.hooks | default({}, true)) | combine({
+           'SessionStart': style_claude_start_others + [style_claude_compact_hook]})}) }}
+  vars:
+    style_claude_compact_hook:
+      matcher: compact
+      hooks:
+        - type: command
+          command: "{{ style_install_dir }}/compact-reread {{ style_work_dir }}"
           timeout: 10
 
 - name: Чужие группы хуков PreToolUse — начать с пустого

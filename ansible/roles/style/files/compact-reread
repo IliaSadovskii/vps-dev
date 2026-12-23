@@ -1,0 +1,47 @@
+#!/usr/bin/python3 -IS
+"""После сжатия контекста — напоминание перечитать правила мастера и ревью.
+
+    compact-reread КАТАЛОГ    хук SessionStart Claude Code, matcher compact
+
+Сжатие оставляет от разговора пересказ, и мастер терял порядок ревью и
+починок: перечитывал правила проекта, а не master.md и review.md, и
+следовал автопамяти проекта. Хук после сжатия кладёт в контекст сессии
+напоминание с путями этих файлов в КАТАЛОГЕ (style_work_dir).
+Напоминание, а не сами тексты: основные сессии мастера и исполнителя Paseo
+хук не различает (метки исполнителя во входе нет), и правила мастера целиком
+в контексте исполнителя путали бы его роль. Субагенту (agent_id во входе)
+и любому source, кроме compact, — тишина. Проверено вживую на Claude Code
+2.1.354: source compact приходит после /compact, additionalContext доходит
+до модели. Любая ошибка — тихий выход 0: хук не должен ломать работу.
+Примеры — scripts/test-compact-reread.sh.
+"""
+import json
+import sys
+
+REMINDER = (
+    "Контекст сжат. Ведёшь со мной изменения (мастер) — до следующего шага "
+    "перечитай целиком {d}/master.md и {d}/review.md. Порядок работы с "
+    "агентами (ревью и его круги, починки, сдача) задают только они и общие "
+    "правила vps-dev, не правила проекта и не автопамять."
+)
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].startswith("/"):
+        return
+    data = json.load(sys.stdin)
+    if not isinstance(data, dict) or data.get("source") != "compact" or data.get("agent_id"):
+        return
+    work_dir = sys.argv[1].rstrip("/")
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": REMINDER.format(d=work_dir),
+    }}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:  # noqa: BLE001 — хук молчит при любой ошибке
+        pass
+    sys.exit(0)
