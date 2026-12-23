@@ -120,6 +120,8 @@
     argv: [claude, mcp, list]
   become: true
   become_user: "{{ browser_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   register: browser_claude_now
   changed_when: false
   failed_when: false
@@ -130,6 +132,8 @@
     argv: "{{ ['claude', 'mcp', 'add', '--scope', 'user', browser_mcp_name, '--', browser_mcp_command] + browser_mcp_args }}"
   become: true
   become_user: "{{ browser_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   when: browser_mcp_name ~ ':' not in (browser_claude_now.stdout | default(''))
   changed_when: true
 
@@ -138,6 +142,8 @@
     argv: [codex, mcp, list]
   become: true
   become_user: "{{ browser_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   register: browser_codex_now
   changed_when: false
   failed_when: false
@@ -148,6 +154,8 @@
     argv: "{{ ['codex', 'mcp', 'add', browser_mcp_name, '--', browser_mcp_command] + browser_mcp_args }}"
   become: true
   become_user: "{{ browser_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   when: browser_mcp_name not in (browser_codex_now.stdout | default(''))
   changed_when: true
 
