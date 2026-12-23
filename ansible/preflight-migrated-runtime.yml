@@ -1,0 +1,155 @@
+---
+- name: Проверить параметры входа и тома перенесённой машины
+  ansible.builtin.assert:
+    that:
+      - dev_in_tailnet | default(false) | bool
+      - ansible_user == 'dev'
+      - dev_host_fingerprint is defined
+      - dev_migrated_volume is defined
+      - dev_migrated_volume.binds | length > 0
+      - dev_migrated_volume.paths | length > 0
+    fail_msg: Для перенесённой машины нужны вход через Tailscale под dev, закреплённый ключ и описание тома в servers.yml.
+
+- name: Получить адреса машины в Tailscale
+  ansible.builtin.command:
+    argv: [/usr/bin/tailscale, ip]
+  register: migrated_tailnet_addresses
+  changed_when: false
+  check_mode: false
+
+- name: Получить отпечаток открытого ключа SSH
+  ansible.builtin.command:
+    argv: [/usr/bin/ssh-keygen, -lf, /etc/ssh/ssh_host_ed25519_key.pub]
+  register: migrated_ssh_host_key
+  changed_when: false
+  check_mode: false
+
+- name: Сверить адрес подключения и отпечаток из реестра
+  ansible.builtin.assert:
+    that:
+      - ansible_host in migrated_tailnet_addresses.stdout_lines
+      - migrated_ssh_host_key.stdout.split()[1] == dev_host_fingerprint
+    fail_msg: Адрес прогона или отпечаток SSH не совпадает с перенесённой машиной.
+
+- name: Проверить состояние пароля root
+  ansible.builtin.command:
+    argv: [/usr/bin/passwd, -S, root]
+  register: migrated_root_password
+  changed_when: false
+  check_mode: false
+
+- name: Убедиться, что пароль root заблокирован
+  ansible.builtin.assert:
+    that: migrated_root_password.stdout.split()[1] == 'L'
+    fail_msg: На перенесённой машине ожидается заблокированный пароль root.
+
+- name: Убедиться, что контейнерный runtime уже работает
+  # Совместимые роли используют Docker. При остановленном демоне его мог бы поднять docker.socket.
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, --quiet, "{{ item }}"]
+  loop: [docker.service, containerd.service]
+  changed_when: false
+  check_mode: false
+
+- name: Получить номер тома по by-id
+  ansible.builtin.command:
+    argv: [/usr/bin/stat, -L, '-c', '%Hr:%Lr', '--', "{{ dev_migrated_volume.device }}"]
+  register: migrated_volume_device
+  changed_when: false
+  check_mode: false
+
+- name: Получить номер устройства смонтированной ext4
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/findmnt
+      - --noheadings
+      - --raw
+      - --output
+      - MAJ:MIN
+      - --types
+      - ext4
+      - --options
+      - rw
+      - --mountpoint
+      - "{{ dev_migrated_volume.mountpoint }}"
+  register: migrated_volume_mount
+  changed_when: false
+  check_mode: false
+
+- name: Сверить mountpoint с устройством из servers.yml
+  ansible.builtin.assert:
+    that:
+      - migrated_volume_device.stdout != '0:0'
+      - migrated_volume_mount.stdout == migrated_volume_device.stdout
+    fail_msg: >-
+      {{ dev_migrated_volume.mountpoint }} должен быть смонтированной ext4 на {{ dev_migrated_volume.device }}.
+
+- name: Получить устройство каждого обязательного bind mount
+  ansible.builtin.command:
+    argv: [/usr/bin/findmnt, -rn, -o, 'MAJ:MIN', --mountpoint, "{{ item }}"]
+  loop: "{{ dev_migrated_volume.binds.keys() | list }}"
+  register: migrated_bind_mounts
+  changed_when: false
+  check_mode: false
+
+- name: Проверить, что bind mounts находятся на томе
+  ansible.builtin.assert:
+    that: item.stdout == migrated_volume_device.stdout
+    fail_msg: "Bind mount {{ item.item }} находится не на {{ dev_migrated_volume.device }}."
+  loop: "{{ migrated_bind_mounts.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Получить устройство и inode двух сторон bind mount
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/stat
+      - '-L'
+      - '-c'
+      - '%d:%i'
+      - '--'
+      - "{{ item.key }}"
+      - "{{ dev_migrated_volume.mountpoint }}/{{ item.value }}"
+  loop: "{{ dev_migrated_volume.binds | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: migrated_bind_inodes
+  changed_when: false
+  check_mode: false
+
+- name: Сверить источники рабочих bind mounts
+  ansible.builtin.assert:
+    that: item.stdout_lines | length == 2 and item.stdout_lines[0] == item.stdout_lines[1]
+    fail_msg: "Bind mount {{ item.item.key }} указывает не на {{ item.item.value }} из реестра."
+  loop: "{{ migrated_bind_inodes.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+
+- name: Проверить устройство рабочих каталогов на томе
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/findmnt
+      - '-rn'
+      - '-o'
+      - 'MAJ:MIN'
+      - --target
+      - "{{ dev_migrated_volume.mountpoint }}/{{ item }}"
+  loop: "{{ dev_migrated_volume.paths }}"
+  register: migrated_data_mounts
+  changed_when: false
+  check_mode: false
+
+- name: Сверить размещение рабочих каталогов
+  ansible.builtin.assert:
+    that: item.stdout == migrated_volume_device.stdout
+    fail_msg: "Рабочий каталог {{ item.item }} не находится на {{ dev_migrated_volume.device }}."
+  loop: "{{ migrated_data_mounts.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Какие службы остаются под текущим управлением
+  ansible.builtin.debug:
+    msg:
+      - "Сохранены Docker, уборка, heartbeat, ports/Serve, DbGate, CLI агентов, Paseo, мониторинг, style и браузер."
+      - "Привязки скиллов и служба обновлений также сохраняются до отдельной приёмки."
+      - "Переход Paseo на постоянный unit выполняется отдельно."

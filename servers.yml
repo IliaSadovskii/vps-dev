@@ -30,6 +30,41 @@ all:
           dev_hardware: "CX43 — 8 vCPU, 16 ГБ RAM, 160 ГБ системный диск"
           # Сверен по диску через Rescue и при строгой проверке ключа SSH.
           dev_host_fingerprint: "SHA256:Knhg6d1QUX+EZcNWH1gHm0BsDSwUbERHa01t7p34nBs"
+          dev_preserve_migrated_runtime: true
+          bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3
+          dev_migrated_volume:
+            device: /dev/disk/by-id/scsi-0HC_Volume_107965345
+            mountpoint: /mnt/HC_Volume_107676745
+            binds:
+              /home/dev/.paseo: vps-dev-data/paseo-handoff-r3-20261223-012644-ee21fc/tree/home/dev/.paseo
+              /home/dev/.claude: vps-dev-data/paseo-handoff-r3-20261223-012644-ee21fc/tree/home/dev/.claude
+              /home/dev/.codex: vps-dev-data/paseo-handoff-r3-20261223-012644-ee21fc/tree/home/dev/.codex
+              /var/lib/docker/volumes/blind-pereezd_garage-data/_data: vps-dev-data/docker-volumes/blind-pereezd_garage-data
+              /var/lib/docker/volumes/blind-pereezd_garage-meta/_data: vps-dev-data/docker-volumes/blind-pereezd_garage-meta
+              /var/lib/docker/volumes/blind-pereezd_postgres-data/_data: vps-dev-data/docker-volumes/blind-pereezd_postgres-data
+              /var/lib/docker/volumes/blind-pereezd_redis-data/_data: vps-dev-data/docker-volumes/blind-pereezd_redis-data
+              /var/lib/docker/volumes/listate-b_garage-data/_data: vps-dev-data/docker-volumes/listate-b_garage-data
+              /var/lib/docker/volumes/listate-b_garage-meta/_data: vps-dev-data/docker-volumes/listate-b_garage-meta
+              /var/lib/docker/volumes/listate-b_postgres-data/_data: vps-dev-data/docker-volumes/listate-b_postgres-data
+              /var/lib/docker/volumes/listate-b_redis-data/_data: vps-dev-data/docker-volumes/listate-b_redis-data
+              /var/lib/docker/volumes/listate-contour_crm-postgres-data/_data: vps-dev-data/docker-volumes/listate-contour_crm-postgres-data
+              /var/lib/docker/volumes/listate-contour_crm-redis-data/_data: vps-dev-data/docker-volumes/listate-contour_crm-redis-data
+              /var/lib/docker/volumes/listate-platform-app_postgres-data/_data: vps-dev-data/docker-volumes/listate-platform-app_postgres-data
+              /var/lib/docker/volumes/listate_redis-data/_data: vps-dev-data/docker-volumes/listate_redis-data
+              /var/lib/docker/volumes/pereezd-source-data/_data: vps-dev-data/docker-volumes/pereezd-source-data
+              /var/lib/docker/volumes/pereezd-source-meta/_data: vps-dev-data/docker-volumes/pereezd-source-meta
+              /var/lib/docker/volumes/restway_db/_data: vps-dev-data/docker-volumes/restway_db
+              /var/lib/docker/volumes/vps-dev-mail_vps-dev-mail-data/_data: vps-dev-data/docker-volumes/vps-dev-mail_vps-dev-mail-data
+            paths:
+              - listate-contour-stand/storage/data
+              - listate-contour-stand/storage/meta
+              - listate-dev-storage/garage-data
+              - listate-dev-storage/garage-meta
+              - listate-dev-storage/postgres-data/18/docker
+              - vps-dev-data/restway-menu/db
+              - vps-dev-data/restway-menu/storage
+              - vps-dev-data/restway-server/db
+              - vps-dev-data/restway-server/storage
 
       vars:
         # ═══ Кто ходит на эти машины ═════════════════════════════════════

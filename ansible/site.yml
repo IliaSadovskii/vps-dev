@@ -22,6 +22,11 @@
   gather_subset: [min]
 
   pre_tasks:
+    - name: Проверить состояние перенесённой машины до настройки
+      ansible.builtin.import_tasks: preflight-migrated-runtime.yml
+      when: dev_preserve_migrated_runtime | default(false) | bool
+      tags: always
+
     - name: Версии, выбранные на самой машине
       # Файла нет — значит машину не обновляли со страницы :8072, и все
       # версии берутся из репозитория. Есть — он сильнее: страница пишет
@@ -139,7 +144,10 @@
     - role: dockerd
       tags: [docker, dockerd]
       # Сухой прогон на машине без Docker — см. pre_tasks «Есть ли уже Docker».
-      when: not (ansible_check_mode and not (dev_dockerd.stat.exists | default(false)))
+      # Обновление пакетов и конфигурации может перезапустить принятый runtime.
+      when:
+        - not (dev_preserve_migrated_runtime | default(false) | bool)
+        - not (ansible_check_mode and not (dev_dockerd.stat.exists | default(false)))
       vars:
         docker_install_compose_plugin: true
         docker_install_compose: false
@@ -151,6 +159,7 @@
     # диск заполнен выше порога. После dockerd — раньше убирать нечего.
     - role: dockergc
       tags: [dockergc]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Закрывает наружу ВСЁ. После tailscale, потому что закрывать вход можно
     # только с работающим запасным путём.
@@ -167,6 +176,7 @@
 
     - role: heartbeat
       tags: [heartbeat]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # ═══ Рабочее место ═══════════════════════════════════════════════════
 
@@ -188,6 +198,7 @@
 
     - role: ports
       tags: [ports]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Дозел: журналы контейнеров в браузере, сокет только на чтение.
     # Роль взята у листейта целиком.
@@ -199,17 +210,21 @@
     # ни один порт БД наружу открывать не надо. Аналога у листейта нет.
     - role: dbclient
       tags: [dbclient]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # CLI агентов на хост. До paseo: он их запускает, а логин у них общий —
     # ровно поэтому на хост, а не в контейнер.
     - role: agents
       tags: [agents]
+      # Не обновляем CLI под живыми агентами и не меняем перенесённый config.toml.
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Клиент к CLI агентов: веб и телефон вместо SSH-сессии. После agents:
     # находит CLI на общем $PATH и их логин. Роль же убирает с машины
     # Agent of Empires и оркестратор orch, которые стояли здесь до него.
     - role: paseo
       tags: [paseo]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Терминал в браузере — с дашборда, без SSH-клиента. Открывается в
     # /projects и работает под тем же пользователем, что paseo: вход в CLI
@@ -229,6 +244,7 @@
     # Мониторинг машины и контейнеров с историей и порогами.
     - role: monitor
       tags: [monitor]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Сколько осталось от лимитов подписок агентов — одной страницей,
     # без похода на сайт каждого поставщика. После monitor: там про железо
@@ -241,12 +257,14 @@
     # рядом с limits: это тоже своя страница на инфра-порту.
     - role: style
       tags: [style]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Общий браузер для агентов: Chromium в контейнере, посредник на
     # хосте. После style: роль дописывает в общий промпт блок о том, что
     # браузер есть и как им пользоваться, — файл к этому моменту создан.
     - role: browser
       tags: [browser]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Справочник чужих библиотек: документация нужной версии вместо памяти
     # агента. После style по той же причине, что и браузер: роль кладёт
@@ -260,6 +278,8 @@
     # SSH источника не имеет — роль скажет об этом и подключит на следующем.
     - role: session
       tags: [session]
+      # Сохраняем состав ссылок в перенесённых профилях до сверки.
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Обновление служб кнопкой: своя страница, выбранная версия пишется
     # на машине и переживает выкатку. Последней среди страниц: ей нужны
@@ -267,6 +287,7 @@
     # опроса релизов.
     - role: updates
       tags: [updates]
+      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Ловушка почты для проектов.
     - role: mail

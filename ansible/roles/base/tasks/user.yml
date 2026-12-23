@@ -49,7 +49,9 @@
   # Скрываем только сам пароль/хеш, а не всю задачу: no_log: true спрятал бы
   # и причину падения, и разбираться пришлось бы вслепую.
   no_log: "{{ base_root_password | length > 0 }}"
-  when: base_root_password | length > 0
+  when:
+    - not (dev_preserve_migrated_runtime | default(false) | bool)
+    - base_root_password | length > 0
 
 - name: Сказать, что пароль root не задан
   # Не останавливаем прогон — в servers.yml пароль явно объявлен опциональным
@@ -61,7 +63,9 @@
       base_root_password не задан — аварийный вход через веб-консоль
       провайдера паролем работать не будет. Это ожидаемо, если он не нужен;
       если нужен — задай VPS_DEV_ROOT_PASSWORD в окружении/секретах.
-  when: base_root_password | length == 0
+  when:
+    - not (dev_preserve_migrated_runtime | default(false) | bool)
+    - base_root_password | length == 0
 
 - name: Проверить, что список ключей не пуст
   # Список — единственный источник правды о том, кому можно войти, а задача
