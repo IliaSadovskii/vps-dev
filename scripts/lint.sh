@@ -27,6 +27,14 @@ echo ""
 echo "→ Проверяю сценарии Ansible"
 ansible_run ansible-lint site.yml
 
+echo ""
+echo "→ Проверяю условия первой выкатки перенесённой машины"
+docker run --rm --network none \
+    --user "$(id -u):$(id -g)" \
+    -v "${ROOT_DIR}/ansible:/work:ro" \
+    -v "${ROOT_DIR}/servers.yml:/servers.yml:ro" \
+    "$ANSIBLE_IMAGE" python3 /work/tests/test-migrated-runtime.py /servers.yml
+
 # Роли кладут на машину не только bash-скрипты: служба лимитов — это скрипт
 # на Python. Опечатку в нём иначе поймал бы только systemd на машине, уже
 # после выкатки. Разбираем деревом, а не py_compile: тот кладёт рядом
