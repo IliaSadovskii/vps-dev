@@ -1,0 +1,36 @@
+---
+- name: Узнать системную npm-версию при первой установке CLI в пользовательский префикс
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/node
+      - --eval
+      - |
+        const { readFileSync, statSync } = require('node:fs');
+        const { join } = require('node:path');
+        const [prefix, name, systemModules] = process.argv.slice(1);
+        const userManifest = join(prefix, 'lib/node_modules', name, 'package.json');
+        if (statSync(userManifest, { throwIfNoEntry: false })) process.exit(0);
+        const manifest = join(systemModules, name, 'package.json');
+        const system = statSync(manifest, { throwIfNoEntry: false });
+        if (!system) process.exit(0);
+        const { name: installed, version } = JSON.parse(readFileSync(manifest, 'utf8'));
+        const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+        if (!system.isFile() || system.uid !== 0 || (system.mode & 0o022) ||
+            installed !== name || typeof version !== 'string' || !semver.test(version)) {
+          throw new Error('Untrusted system npm package metadata: ' + name);
+        }
+        process.stdout.write(version);
+      - "{{ agents_npm_prefix }}"
+      - "{{ agents_cli_package }}"
+      - /usr/lib/node_modules
+  register: agents_npm_seed_version
+  changed_when: false
+  check_mode: false
+  when: agents_npm_state == 'present'
+
+- name: Установить npm CLI от пользователя
+  community.general.npm:
+    name: "{{ agents_cli_package }}"
+    global: true
+    state: "{{ agents_npm_state }}"
+    version: "{{ agents_npm_seed_version.stdout | default('') or omit }}"

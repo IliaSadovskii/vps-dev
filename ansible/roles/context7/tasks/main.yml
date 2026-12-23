@@ -26,6 +26,8 @@
     argv: [claude, mcp, list]
   become: true
   become_user: "{{ context7_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   register: context7_claude_now
   changed_when: false
   failed_when: false
@@ -36,6 +38,8 @@
     argv: [claude, mcp, add, --scope, user, "{{ context7_mcp_name }}", --, "{{ context7_mcp_command }}"]
   become: true
   become_user: "{{ context7_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   when: context7_mcp_name ~ ':' not in (context7_claude_now.stdout | default(''))
   changed_when: true
 
@@ -44,6 +48,8 @@
     argv: [codex, mcp, list]
   become: true
   become_user: "{{ context7_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   register: context7_codex_now
   changed_when: false
   failed_when: false
@@ -54,6 +60,8 @@
     argv: [codex, mcp, add, "{{ context7_mcp_name }}", --, "{{ context7_mcp_command }}"]
   become: true
   become_user: "{{ context7_user }}"
+  environment:
+    PATH: "{{ agents_cli_path }}"
   when: context7_mcp_name not in (context7_codex_now.stdout | default(''))
   changed_when: true
 

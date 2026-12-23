@@ -96,13 +96,58 @@
         msg: "Сухой прогон: npm ещё не установлен, проверку CLI агентов пропускаю."
       when: ansible_check_mode and not (agents_npm_bin.stat.exists | default(false))
 
-    - name: "CLI агентов: {{ dev_agent_clis | join(', ') }}"
-      community.general.npm:
-        name: "{{ agents_npm_packages[item] }}"
-        global: true
-        state: "{{ agents_npm_state }}"
-      loop: "{{ dev_agent_clis }}"
-      when: not (ansible_check_mode and not (agents_npm_bin.stat.exists | default(false)))
+    - name: Настроить обновляемые CLI пользователя
+      become: true
+      become_user: "{{ base_deploy_user }}"
+      environment:
+        HOME: "/home/{{ base_deploy_user }}"
+        NPM_CONFIG_PREFIX: "{{ agents_npm_prefix }}"
+        PATH: "{{ agents_cli_path }}"
+      block:
+        - name: Пользовательский префикс npm
+          ansible.builtin.file:
+            path: "{{ agents_npm_prefix }}"
+            state: directory
+            mode: '0755'
+
+        - name: Выбрать пользовательский префикс npm
+          ansible.builtin.lineinfile:
+            path: "/home/{{ base_deploy_user }}/.npmrc"
+            regexp: '^\s*prefix\s*='
+            line: "prefix={{ agents_npm_prefix }}"
+            create: true
+            mode: '0600'
+
+        - name: Проверить права действующего профиля оболочки
+          ansible.builtin.stat:
+            path: "/home/{{ base_deploy_user }}/.profile"
+            follow: true
+          register: agents_login_profile
+
+        - name: Добавить пользовательские CLI в PATH терминала
+          ansible.builtin.blockinfile:
+            path: "/home/{{ base_deploy_user }}/.profile"
+            marker: "# {mark} vps-dev user agent CLIs"
+            block: |
+              export PATH="$HOME/.local/bin:"{{ (agents_npm_prefix ~ '/bin') | quote }}":$PATH"
+              {% if 'claude' in dev_agent_clis %}
+              export DISABLE_AUTOUPDATER=1
+              {% endif %}
+            create: true
+            mode: "{{ agents_login_profile.stat.mode | default('0644') }}"
+
+        - name: Пользовательские npm CLI агентов
+          ansible.builtin.include_tasks: npm-provider.yml
+          loop: "{{ dev_agent_clis | reject('equalto', 'claude') | list }}"
+          loop_control:
+            loop_var: agents_cli
+          vars:
+            agents_cli_package: "{{ agents_npm_packages[agents_cli] }}"
+          when: not (ansible_check_mode and not (agents_npm_bin.stat.exists | default(false)))
+
+        - name: Установить native Claude при отсутствии launcher
+          ansible.builtin.include_tasks: claude-native.yml
+          when: "'claude' in dev_agent_clis"
 
     - name: Убрать адаптеры, которые роль ставила раньше
       # Разовая уборка: больше их никто не зовёт. Где их нет — ничего не делает.
@@ -156,7 +201,9 @@
       become: true
       become_user: "{{ base_deploy_user }}"
       environment:
+        HOME: "/home/{{ base_deploy_user }}"
         CODEX_HOME: "/home/{{ base_deploy_user }}/.codex"
+        PATH: "{{ agents_cli_path }}"
       register: agents_codex_features_now
       changed_when: false
       failed_when: false
@@ -182,7 +229,9 @@
       become: true
       become_user: "{{ base_deploy_user }}"
       environment:
+        HOME: "/home/{{ base_deploy_user }}"
         CODEX_HOME: "/home/{{ base_deploy_user }}/.codex"
+        PATH: "{{ agents_cli_path }}"
       loop: "{{ agents_codex_features }}"
       changed_when: true
       when:
