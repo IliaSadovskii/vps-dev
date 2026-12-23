@@ -48,10 +48,18 @@
           register: agents_claude_bootstrap_version
           changed_when: false
 
+        - name: Версия Claude должна читаться, иначе установка сменила бы её
+          ansible.builtin.assert:
+            that: agents_claude_bootstrap_version.stdout is match('[0-9]+\\.[0-9]+\\.[0-9]+ \\(Claude Code\\)$')
+            fail_msg: >-
+              Не разобрал ответ `{{ agents_claude_bootstrap }} --version`:
+              «{{ agents_claude_bootstrap_version.stdout }}».
+            quiet: true
+
         - name: Установить native бинарник Claude
           ansible.builtin.command:
             argv:
               - "{{ agents_claude_bootstrap }}"
               - install
-              - "{{ agents_claude_bootstrap_version.stdout | regex_search('^[0-9]+\\.[0-9]+\\.[0-9]+(?= \\(Claude Code\\)$)') or 'stable' }}"
+              - "{{ agents_claude_bootstrap_version.stdout.split() | first }}"
             creates: "/home/{{ base_deploy_user }}/.local/bin/claude"

@@ -137,11 +137,12 @@
             mode: "{{ agents_login_profile.stat.mode | default('0644') }}"
 
         - name: Пользовательские npm CLI агентов
-          community.general.npm:
-            name: "{{ agents_npm_packages[item] }}"
-            global: true
-            state: "{{ agents_npm_state }}"
+          ansible.builtin.include_tasks: npm-provider.yml
           loop: "{{ dev_agent_clis | reject('equalto', 'claude') | list }}"
+          loop_control:
+            loop_var: agents_cli
+          vars:
+            agents_cli_package: "{{ agents_npm_packages[agents_cli] }}"
           when: not (ansible_check_mode and not (agents_npm_bin.stat.exists | default(false)))
 
         - name: Установить native Claude при отсутствии launcher
