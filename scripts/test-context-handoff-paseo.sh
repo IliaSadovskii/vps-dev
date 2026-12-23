@@ -21,7 +21,7 @@ cat > "$tmp/bin/paseo" <<'EOF'
 case "$1" in
     status)
         [ -z "${FAKE_STATUS_FAIL:-}" ] || { echo "daemon not running" >&2; exit 1; }
-        echo '{"listen": "127.0.0.1:9", "localDaemon": "running"}' ;;
+        echo '{"listen": "127.0.0.1:9", "ownerEndpoint": "/run/owner.sock", "localDaemon": "running"}' ;;
     send)
         shift
         # Строкой JSON-массива; в тексте напоминания переводов строки нет
@@ -37,7 +37,7 @@ esac
 EOF
 cat > "$tmp/bin/paseo-agent-usage" <<'EOF'
 #!/usr/bin/env bash
-[ "$*" = "127.0.0.1:9" ] || { echo "fake paseo-agent-usage: адрес $*" >&2; exit 3; }
+[ "$*" = "/run/owner.sock" ] || { echo "fake paseo-agent-usage: адрес $*" >&2; exit 3; }
 cat "$FAKE_AGENTS"
 EOF
 chmod +x "$tmp/bin/paseo" "$tmp/bin/paseo-agent-usage"

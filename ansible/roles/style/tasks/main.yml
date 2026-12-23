@@ -56,7 +56,7 @@
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
-  loop: [review, master, executor]
+  loop: [review, master, executor, reviewer]
 
 - name: Как работать — общие правила для любого агента и проекта
   # Здесь только то, что нужно каждой роли независимо от проекта.
@@ -154,8 +154,9 @@
       нужно целое число токенов не меньше 100000, без суффикса.
     quiet: true
 
-- name: Передача по порогу контекста — хук и наблюдатель Paseo
-  # Раньше слияния в settings.json: хук ссылается на context-handoff.
+- name: Передача по порогу контекста — хук и наблюдатель Paseo; напоминание после сжатия
+  # Раньше слияния в settings.json: хуки ссылаются на context-handoff и
+  # compact-reread.
   # paseo-agent-usage — список агентов Paseo с занятым контекстом для
   # наблюдателя (`context-handoff paseo`, таймер ниже).
   ansible.builtin.copy:
@@ -164,7 +165,7 @@
     owner: root
     group: root
     mode: '0755'
-  loop: [context-handoff, paseo-agent-usage]
+  loop: [context-handoff, paseo-agent-usage, compact-reread]
 
 - name: Без прежнего списка сторожа баз
   # Машина не знает, какие базы ценны. Списков проектов не ведём.
@@ -183,9 +184,11 @@
 
 - name: Свои типы субагентов — ревьюер и исследователь
   # omitClaudeMd: свои правила в теле, остальное в задании.
-  # Так каждая роль грузит только своё. Правила ревьюера и
-  # исследователя — part-reviewer.md.j2 и part-researcher.md.j2: те же
-  # тексты берут профили Paseo (ниже). Чужие файлы в каталоге не трогаем; файл с нашим именем перед заменой сохраняется копией (backup). omitClaudeMd — с
+  # Так каждая роль грузит только своё. Правила ревьюера —
+  # part-reviewer.md.j2, тот же текст в work/reviewer.md; исследователя —
+  # part-researcher.md.j2, его же берёт профиль Paseo (ниже). Чужие файлы в
+  # каталоге не трогаем; файл с нашим именем перед заменой сохраняется
+  # копией (backup). omitClaudeMd — с
   # Claude Code 2.1.271 (code.claude.com/docs/en/sub-agents, прочитано
   # 2026-11-24; на машине 2.1.326).
   ansible.builtin.template:
@@ -277,17 +280,29 @@
     style_paseo_profiles_ours: []
 
 - name: Свои профили Paseo — каждая роль для каждого провайдера
+  # Профиль уже есть — меняем только имя, промпт и заметки: провайдера,
+  # режим, модель и размышление владелец настраивает в Paseo сам. Умолчания
+  # роли — новому профилю и вместо снятого своего провайдера: на него
+  # профиль ссылался бы в пустоту.
   ansible.builtin.set_fact:
     style_paseo_profiles_ours: >-
-      {{ style_paseo_profiles_ours + [{
-           'id': 'vps-dev-' ~ role.id ~ ('' if base.provider == 'claude' else '-' ~ base.provider),
-           'name': role.name ~ ' · ' ~ base.label,
-           'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider),
-           'systemPrompt': (lookup('ansible.builtin.template', role.prompt) | trim)
-                           ~ (newline ~ extra if extra else ''),
-           'notes': role.notes}
-         | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {})] }}
+      {{ style_paseo_profiles_ours + [
+         (old if old else fresh)
+         | combine(fresh if old.provider | default('') in style_paseo_providers_retired else {})
+         | combine({
+             'name': role.name ~ ' · ' ~ base.label,
+             'systemPrompt': (lookup('ansible.builtin.template', role.prompt) | trim)
+                             ~ (newline ~ extra if extra else ''),
+             'notes': role.notes})] }}
   vars:
+    profile_id: "{{ 'vps-dev-' ~ role.id ~ ('' if base.provider == 'claude' else '-' ~ base.provider) }}"
+    old: >-
+      {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
+         | selectattr('id', 'equalto', profile_id) | first | default({}) }}
+    fresh: >-
+      {{ {'id': profile_id,
+          'provider': (tuned.readonly if role.readonly and tuned.readonly is defined else base.provider)}
+         | combine({'modeId': tuned.modeId} if tuned.modeId is defined else {}) }}
     base: "{{ item.0 }}"
     role: "{{ item.1 }}"
     tuned: "{{ style_paseo_provider_settings[item.0.provider] | default({}) }}"
@@ -305,12 +320,10 @@
 - name: Профили недоступных провайдеров — оставить как были
   # Прежний свой провайдер в профиле (codex-readonly) выкатка убирает —
   # такой профиль переводим на сам провайдер, чтобы он не ссылался в пустоту.
-  # Модели меняются. Даже в сохранённом профиле не закрепляем старую.
   ansible.builtin.set_fact:
     style_paseo_profiles_kept: >-
-      {{ style_paseo_profiles_kept + [old | dict2items | rejectattr('key', 'equalto', 'model') | items2dict
-                                      | combine({'provider': item.0}
-                                                if old.provider | default('') in style_paseo_providers_retired else {})] }}
+      {{ style_paseo_profiles_kept + [old | combine({'provider': item.0}
+                                                     if old.provider | default('') in style_paseo_providers_retired else {})] }}
   vars:
     old: >-
       {{ (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
@@ -322,7 +335,7 @@
     label: "{{ item.1.name }} · {{ item.0 }}"
 
 - name: Профили Paseo целиком — чужие как есть, свои заново
-  # Свои — по префиксу id vps-dev-: выкатка ставит их заново (промпт мог
+  # Свои — по префиксу id vps-dev-: выкатка собирает их выше (промпт мог
   # поменяться), профили недоступного сейчас провайдера оставляет как были,
   # а профили провайдера, которого больше нет, уходят. Paseo не ответил о
   # провайдерах — заново только те, что собрали; остальные свои остаются,
@@ -335,6 +348,19 @@
           (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true)
           | rejectattr('id', 'in', style_paseo_profiles_ours | map(attribute='id') | list) | list)
          + style_paseo_profiles_kept + style_paseo_profiles_ours }}
+
+- name: Копия config.json Paseo перед правкой — для отката
+  # Права 0600 и владелец — как у самого файла: в нём хеш пароля.
+  ansible.builtin.copy:
+    src: "{{ style_paseo_home }}/config.json"
+    dest: "{{ style_paseo_home }}/config.json.before-vps-dev"
+    remote_src: true
+    owner: "{{ style_user }}"
+    group: "{{ style_user }}"
+    mode: '0600'
+  when:
+    - style_paseo_config.stat.exists
+    - (style_paseo_now.daemon | default({}, true)).agentProfiles | default([], true) != style_paseo_profiles_want
 
 - name: Свои провайдеры, профили и корень копий в config.json Paseo
   # Пишет и применяет сам Paseo: проверяет весь файл по своей схеме и без
@@ -482,6 +508,37 @@
             {{ style_context_handoff_limit | int }} {{ style_context_handoff_step | int }}
           timeout: 10
 
+- name: Чужие группы хуков SessionStart — начать с пустого
+  # Так же, как PostToolBatch выше: своя группа — matcher compact и ровно
+  # один хук с командой от пути compact-reread и пробела; её ставим заново
+  # в конец, чужие остаются как были. Почему хук — docstring скрипта.
+  ansible.builtin.set_fact:
+    style_claude_start_others: []
+
+- name: Чужие группы хуков SessionStart
+  ansible.builtin.set_fact:
+    style_claude_start_others: "{{ style_claude_start_others + [item] }}"
+  loop: "{{ (style_claude_want.hooks | default({}, true)).SessionStart | default([], true) }}"
+  loop_control:
+    label: "{{ item | to_json | truncate(80) }}"
+  when: >-
+    not ((item.hooks | default([], true) | length) == 1
+         and ((item.hooks | default([], true) | first).command | default('', true) | string)
+             .startswith(style_install_dir ~ '/compact-reread '))
+
+- name: Желаемый хук compact-reread в SessionStart
+  ansible.builtin.set_fact:
+    style_claude_want: >-
+      {{ style_claude_want | combine({'hooks': (style_claude_want.hooks | default({}, true)) | combine({
+           'SessionStart': style_claude_start_others + [style_claude_compact_hook]})}) }}
+  vars:
+    style_claude_compact_hook:
+      matcher: compact
+      hooks:
+        - type: command
+          command: "{{ style_install_dir }}/compact-reread {{ style_work_dir }}"
+          timeout: 10
+
 - name: Чужие группы хуков PreToolUse — начать с пустого
   # Своих хуков в PreToolUse больше нет. Их группы (один
   # хук с командой снятого, в том числе по прежнему пути в ~/.claude/hooks)
@@ -542,6 +599,22 @@
 
 # ═══ Наблюдатель передачи для агентов Paseo ═════════════════════════
 
+- name: Замаскированы ли юниты наблюдателя
+  # При переезде юниты замаскировали (ссылка на /dev/null).
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/context-handoff-paseo.{{ item }}"
+  loop: [service, timer]
+  register: style_handoff_masks
+
+- name: Снять маску с юнитов наблюдателя
+  ansible.builtin.file:
+    path: "{{ item.stat.path }}"
+    state: absent
+  loop: "{{ style_handoff_masks.results | selectattr('stat.lnk_source', 'defined')
+            | selectattr('stat.lnk_source', 'equalto', '/dev/null') | list }}"
+  loop_control:
+    label: "{{ item.stat.path }}"
+
 - name: Наблюдатель передачи — служба и таймер
   # Раз в минуту `context-handoff paseo` пишет исполнителю Paseo с контекстом
   # от style_context_handoff_limit (почему так — в defaults и в скрипте).
@@ -574,7 +647,10 @@
     name: context-handoff-paseo.timer
     enabled: true
     state: started
-  when: not (ansible_check_mode and not (style_handoff_timer.stat.exists | default(false)))
+  # Маску в сухом прогоне тоже никто не снял — включать нечего.
+  when: >-
+    not (ansible_check_mode and (not (style_handoff_timer.stat.exists | default(false))
+                                 or style_handoff_timer.stat.lnk_source | default('') == '/dev/null'))
 
 # ═══ Служба ══════════════════════════════════════════════════════════
 

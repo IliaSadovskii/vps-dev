@@ -380,8 +380,10 @@ def paseo_main(args):
         return 2
     budget = Budget()
     try:
-        listen = json.loads(paseo_run(budget, "paseo", "status", "--json"))["listen"]
-        agents = json.loads(paseo_run(budget, "paseo-agent-usage", listen))
+        status = json.loads(paseo_run(budget, "paseo", "status", "--json"))
+        # Сокет владельца — первым: host:port закрыт, если у демона стоит пароль.
+        address = status.get("ownerEndpoint") or status["listen"]
+        agents = json.loads(paseo_run(budget, "paseo-agent-usage", address))
         if not isinstance(agents, list):
             raise ValueError("ждал JSON-массив агентов")
     except Exception as err:  # noqa: BLE001 — демона нет или ответ не тот

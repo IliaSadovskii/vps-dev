@@ -18,6 +18,7 @@ expected = {
     Path({{ json_value(style_work_dir ~ '/master.md') }}): "{{ lookup('ansible.builtin.template', 'work-master.md.j2') | hash('sha256') }}",
     Path({{ json_value(style_work_dir ~ '/review.md') }}): "{{ lookup('ansible.builtin.template', 'work-review.md.j2') | hash('sha256') }}",
     Path({{ json_value(style_work_dir ~ '/executor.md') }}): "{{ lookup('ansible.builtin.template', 'work-executor.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/reviewer.md') }}): "{{ lookup('ansible.builtin.template', 'work-reviewer.md.j2') | hash('sha256') }}",
 {% if style_claude_agents is defined and not (style_claude_agents.skipped | default(false)) %}
     Path({{ json_value(style_claude_agents_dir ~ '/reviewer.md') }}): "{{ lookup('ansible.builtin.template', 'agent-reviewer.md.j2') | hash('sha256') }}",
 {% endif %}
@@ -51,7 +52,7 @@ for path, digest in expected.items():
         status = "файл недоступен"
     except ValueError as error:
         status = str(error)
-    print(f"{path.name} — {status}")
+    print(f"{path.parent.name}/{path.name} — {status}")
     ok = ok and status == "совпадает"
 
 raise SystemExit(0 if ok else 1)

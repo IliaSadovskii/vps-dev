@@ -257,7 +257,6 @@
     # рядом с limits: это тоже своя страница на инфра-порту.
     - role: style
       tags: [style]
-      when: not (dev_preserve_migrated_runtime | default(false) | bool)
 
     # Общий браузер для агентов: Chromium в контейнере, посредник на
     # хосте. После style: роль дописывает в общий промпт блок о том, что

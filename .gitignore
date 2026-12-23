@@ -10,3 +10,6 @@ __pycache__/
 session/skills/paseo*/
 session/skills/synced/
 session/skills/.trash/
+
+# Замок ansible-lint и ansible-galaxy в каталоге проекта
+ansible/.ansible/.lock
