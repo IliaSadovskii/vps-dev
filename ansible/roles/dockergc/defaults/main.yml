@@ -2,6 +2,11 @@
 # Автоматическая уборка Docker — см. комментарий в самом скрипте
 # (roles/dockergc/files/vps-dev-docker-gc) за подробным «почему».
 
+# Что из роли включать (решает site.yml): уборку Docker вместе с кэшами
+# и сторожа диска — порознь.
+dockergc_enabled: true
+diskguard_enabled: true
+
 dockergc_install_dir: /usr/local/bin
 dockergc_state_dir: /var/lib/vps-dev/dockergc
 dockergc_log_file: "{{ dockergc_state_dir }}/dockergc.log"
@@ -9,6 +14,11 @@ dockergc_log_file: "{{ dockergc_state_dir }}/dockergc.log"
 # Остановленный контейнер, чей проект ещё жив (папка на месте) — сколько
 # часов ждать, прежде чем снести. Даёт время заметить неожиданное падение.
 dockergc_exited_grace_hours: 24
+
+# Перед сносом контейнера его `docker inspect` ложится в
+# {{ dockergc_state_dir }}/inspect: по нему контейнер можно собрать заново.
+# Внутри бывают секреты из окружения, поэтому хранится недолго.
+dockergc_inspect_keep_days: 30
 
 # Образ compose-проекта, на который не смотрит ни один контейнер (ни
 # рабочий, ни остановленный) — сколько часов ждать. Дольше, чем у
@@ -53,9 +63,15 @@ cachegc_oncalendar: "Sun *-*-* 06:15:00"
 # чтобы до крика дело доходило только тогда, когда убрать нечего.
 diskguard_threshold_percent: 80
 
+# Тома с данными помимо корня: свободно меньше порога — только уведомление.
+# Docker и кэши лежат на корне, и жёсткий проход такой том не освободил бы.
+diskguard_data_mounts: "{{ [dev_migrated_volume.mountpoint] if dev_migrated_volume is defined else [] }}"
+diskguard_data_free_min_percent: 15
+
 # Общий каталог для вторых стендов и временных копий репозиториев — один
 # на машину, а не где попало в /tmp. Правило для агентов — в
-# machine/ports.md (roles/style). Брошенное здесь сторож убирает сам.
+# machine/ports.md (roles/style). В брошенных копиях
+# сторож удаляет пакеты и кэши сборки, сами копии не трогает.
 diskguard_stands_dir: "{{ base_projects_dir }}/.stands"
 
 # Сюда Paseo кладёт копии рабочих мест задач (его worktrees.root задаёт
@@ -65,7 +81,7 @@ diskguard_stands_dir: "{{ base_projects_dir }}/.stands"
 diskguard_paseo_dir: "{{ diskguard_stands_dir }}/paseo"
 
 # Копия, в которой ничего не менялось столько часов, без контейнеров и
-# процессов, без несохранённой работы в git, — брошенная.
+# процессов, — брошенная.
 diskguard_idle_hours: 24
 
 # Если и после жёсткого прохода выше порога — напоминать не чаще.
@@ -88,5 +104,4 @@ journald_system_max_use: "500M"
 
 # /tmp: systemd по умолчанию чистит его через 30 дней — за это время
 # агенты оставляют там гигабайты логов, снимков и выкладок. Неделя.
-# Копии репозиториев убирает сторож раньше, через сутки.
 tmpfiles_tmp_max_age: "7d"

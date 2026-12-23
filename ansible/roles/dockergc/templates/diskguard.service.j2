@@ -1,6 +1,6 @@
 # Управляется Ansible: roles/dockergc/templates/diskguard.service.j2
 [Unit]
-Description=Сторож диска: брошенные копии стендов и жёсткая уборка при заполнении
+Description=Сторож диска: пакеты в брошенных копиях стендов и заполнение дисков
 After=docker.service
 
 [Service]
@@ -15,6 +15,7 @@ IOSchedulingClass=idle
 # Те же пороги, что у ежедневной уборки: --hard не строже её по томам.
 Environment=DOCKERGC_LOG_FILE={{ dockergc_log_file }}
 Environment=DOCKERGC_EXITED_GRACE_HOURS={{ dockergc_exited_grace_hours }}
+Environment=DOCKERGC_INSPECT_KEEP_DAYS={{ dockergc_inspect_keep_days }}
 Environment=DOCKERGC_IMAGE_GRACE_HOURS={{ dockergc_image_grace_hours }}
 Environment=DOCKERGC_BUILDCACHE_MAX_AGE_HOURS={{ dockergc_buildcache_max_age_hours }}
 Environment=DOCKERGC_BUILDCACHE_MAX_SIZE={{ dockergc_buildcache_max_size }}
@@ -23,6 +24,10 @@ Environment=CACHEGC_DEPLOY_USER={{ base_deploy_user }}
 Environment=CACHEGC_LOG_FILE={{ cachegc_log_file }}
 Environment=CACHEGC_JOURNAL_KEEP_DAYS={{ cachegc_journal_keep_days }}
 Environment=DISKGUARD_THRESHOLD_PERCENT={{ diskguard_threshold_percent }}
+Environment="DISKGUARD_DATA_MOUNTS={{ diskguard_data_mounts | join(' ') }}"
+Environment=DISKGUARD_DATA_FREE_MIN_PERCENT={{ diskguard_data_free_min_percent }}
+# Без уборки Docker сторож её скрипты не зовёт ни в каком проходе.
+Environment=DISKGUARD_DOCKERGC={{ '1' if dockergc_enabled | bool else '0' }}
 Environment=DISKGUARD_IDLE_HOURS={{ diskguard_idle_hours }}
 Environment=DISKGUARD_STANDS_DIRS={{ diskguard_stands_dir }}
 Environment=DISKGUARD_PASEO_DIR={{ diskguard_paseo_dir }}

@@ -140,8 +140,16 @@ echo "→ Проверяю, чьи тома сносит уборка Docker"
 "${ROOT_DIR}/scripts/test-docker-gc.sh"
 
 echo ""
-echo "→ Проверяю, какие копии судит сторож диска"
+echo "→ Проверяю, что сторож диска удаляет в брошенных копиях"
 "${ROOT_DIR}/scripts/test-disk-guard.sh"
+
+echo ""
+echo "→ Проверяю, как часто heartbeat напоминает о томе с данными"
+"${ROOT_DIR}/scripts/test-heartbeat.sh"
+
+echo ""
+echo "→ Проверяю, куда ports-web направляет адреса"
+"${ROOT_DIR}/scripts/test-ports-web.sh"
 
 echo ""
 echo "→ Проверяю, как роль session раскладывает скиллы"

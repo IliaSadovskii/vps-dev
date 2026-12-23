@@ -19,6 +19,33 @@ if [ "$free_percent" -lt {{ heartbeat_disk_free_min_percent }} ]; then
     problems="${problems}на диске осталось ${free_percent}%; "
 fi
 
+# О томе с данными — не каждый проход: освобождать его долго, а убирать решает
+# владелец. Отметка об отправленном ставится после доставки и снимается, когда
+# беды больше нет.
+state_dir={{ heartbeat_state_dir | quote }}
+due_marks=()
+data_problem() { # data_problem ОТМЕТКА ТЕКСТ
+    [ -n "$(find "$state_dir/$1" -mmin -{{ (heartbeat_data_repeat_hours * 60) | int }} 2>/dev/null)" ] && return
+    problems="${problems}$2; "
+    due_marks+=("$state_dir/$1")
+}
+
+{% for mount in heartbeat_data_mounts %}
+{% set mark = mount | replace('/', '_') %}
+# Без проверки монтирования df ответил бы про корень, на котором лежит папка.
+if mountpoint -q {{ mount | quote }}; then
+    rm -f "$state_dir/unmounted{{ mark }}"
+    free_percent=$(( 100 - $(df --output=pcent {{ mount | quote }} | tail -1 | tr -dc '0-9') ))
+    if [ "$free_percent" -lt {{ heartbeat_data_free_min_percent }} ]; then
+        data_problem "low{{ mark }}" "на томе {{ mount }} осталось ${free_percent}%"
+    else
+        rm -f "$state_dir/low{{ mark }}"
+    fi
+else
+    data_problem "unmounted{{ mark }}" "том {{ mount }} не смонтирован"
+fi
+
+{% endfor %}
 {% for svc in heartbeat_watched_services %}
 systemctl is-active --quiet {{ svc }} || problems="${problems}{{ svc }} не работает; "
 {% endfor %}
@@ -46,4 +73,8 @@ if ! curl -fsS -m 10 --retry 3 \
     echo "уведомление не доставлено: ntfy не принял запрос." >&2
     echo "Проверь, что тема ещё существует и адрес совпадает с ntfy_topic." >&2
     exit 1
+fi
+
+if [ -n "${due_marks[*]:-}" ]; then
+    mkdir -p "$state_dir" && touch "${due_marks[@]}"
 fi

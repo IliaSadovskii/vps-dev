@@ -158,6 +158,15 @@ def do_update(job, svc, out):
         return apply_update(job, svc, out, repo)
 
 
+def tailnet_address():
+    """Адрес машины в Tailscale; не в сети — пусто."""
+    try:
+        res = subprocess.run(["/usr/bin/tailscale", "ip", "-4"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return res.stdout.split()[0] if res.returncode == 0 and res.stdout.split() else ""
+
+
 def apply_update(job, svc, out, repo):
     var, value = svc["var"], job["version"]
     if svc.get("image"):
@@ -179,10 +188,14 @@ def apply_update(job, svc, out, repo):
                ANSIBLE_CONFIG="ansible.cfg",
                ANSIBLE_COLLECTIONS_PATH="/usr/share/ansible/collections",
                ANSIBLE_FORCE_COLOR="0")
+    # То же, что передаёт scripts/run-playbook.sh: по этим двум значениям
+    # проверка перенесённой машины сверяет, туда ли пришла выкатка.
+    address = tailnet_address()
+    tailnet = ["-e", f"ansible_host={address}", "-e", "dev_in_tailnet=true"] if address else []
     code = run(["/usr/local/bin/ansible-playbook",
                 "-i", "../servers.yml", "-i", "inventory", "-c", "local",
                 "site.yml", "--tags", ",".join(svc["tags"]),
-                "-e", "dev_pull_mode=true"],
+                *tailnet, "-e", "dev_pull_mode=true"],
                out, cwd=repo / "ansible", env=env)
     if code != 0:
         out.write("\nВыкатка не прошла. Версия в файле осталась выбранной: "

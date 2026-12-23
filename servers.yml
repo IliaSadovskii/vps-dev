@@ -31,6 +31,17 @@ all:
           # Сверен по диску через Rescue и при строгой проверке ключа SSH.
           dev_host_fingerprint: "SHA256:Knhg6d1QUX+EZcNWH1gHm0BsDSwUbERHa01t7p34nBs"
           dev_preserve_migrated_runtime: true
+          # Службы, снова отданные выкатке. Не названная или false — удержана.
+          dev_migrated_services:
+            heartbeat: true
+            ports: true
+            # Уборка Docker и кэшей. Включать после разбора старых дублей и
+            # возврата автозапуска контейнеров: сейчас после перезагрузки все
+            # контейнеры остались бы остановленными и через сутки ушли бы.
+            dockergc: false
+            diskguard: false           # без dockergc Docker не чистит
+            browser_tabs_sweep: false  # только таймер, без второго браузера
+            updates: false
           bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3
           dev_migrated_volume:
             device: /dev/disk/by-id/scsi-0HC_Volume_107965345

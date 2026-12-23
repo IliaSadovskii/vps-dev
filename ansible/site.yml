@@ -155,11 +155,20 @@
 
     # Уборка диска: ежедневно Docker (осиротевшие проекты, старые
     # контейнеры, образы и тома, кэш сборки), еженедельно кэши npm/npx,
-    # раз в час сторож — брошенные копии стендов и жёсткий проход, когда
+    # раз в час сторож — пакеты в брошенных копиях стендов и жёсткий проход, когда
     # диск заполнен выше порога. После dockerd — раньше убирать нечего.
     - role: dockergc
       tags: [dockergc]
-      when: not (dev_preserve_migrated_runtime | default(false) | bool)
+      # Уборка Docker с кэшами и сторож диска включаются порознь: без первой
+      # сторож Docker не чистит.
+      when: (dockergc_enabled | bool) or (diskguard_enabled | bool)
+      vars:
+        dockergc_enabled: >-
+          {{ not (dev_preserve_migrated_runtime | default(false) | bool)
+             or ((dev_migrated_services | default({})).dockergc | default(false) | bool) }}
+        diskguard_enabled: >-
+          {{ not (dev_preserve_migrated_runtime | default(false) | bool)
+             or ((dev_migrated_services | default({})).diskguard | default(false) | bool) }}
 
     # Закрывает наружу ВСЁ. После tailscale, потому что закрывать вход можно
     # только с работающим запасным путём.
@@ -177,6 +186,7 @@
     - role: heartbeat
       tags: [heartbeat]
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
+            or ((dev_migrated_services | default({})).heartbeat | default(false) | bool)
 
     # ═══ Рабочее место ═══════════════════════════════════════════════════
 
@@ -199,6 +209,7 @@
     - role: ports
       tags: [ports]
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
+            or ((dev_migrated_services | default({})).ports | default(false) | bool)
 
     # Дозел: журналы контейнеров в браузере, сокет только на чтение.
     # Роль взята у листейта целиком.
@@ -264,6 +275,11 @@
     - role: browser
       tags: [browser]
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
+            or ((dev_migrated_services | default({})).browser_tabs_sweep | default(false) | bool)
+      vars:
+        # На перенесённой машине браузер уже держит vps-browser-acceptance
+        # на том же порту: второй не поднимаем, только таймер уборки вкладок.
+        browser_sweep_only: "{{ dev_preserve_migrated_runtime | default(false) | bool }}"
 
     # Справочник чужих библиотек: документация нужной версии вместо памяти
     # агента. После style по той же причине, что и браузер: роль кладёт
@@ -287,6 +303,7 @@
     - role: updates
       tags: [updates]
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
+            or ((dev_migrated_services | default({})).updates | default(false) | bool)
 
     # Ловушка почты для проектов.
     - role: mail
