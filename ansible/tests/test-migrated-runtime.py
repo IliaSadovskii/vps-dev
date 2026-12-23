@@ -11,6 +11,15 @@ SERVERS = pathlib.Path(sys.argv.pop(1)) if len(sys.argv) > 1 else ANSIBLE.parent
 HOST = "dev-fsn1-3"
 TAIL_IP = "100.127.21.49"
 HOST_KEY = "SHA256:fixture-only"
+# Выключатель в dev_migrated_services → роль, которую он возвращает выкатке.
+SWITCHES = {
+    "heartbeat": "heartbeat",
+    "ports": "ports",
+    "dockergc": "dockergc",
+    "diskguard": "dockergc",
+    "browser_tabs_sweep": "browser",
+    "updates": "updates",
+}
 
 environment = Environment(undefined=StrictUndefined)
 environment.filters["bool"] = lambda value: str(value).lower() in {"1", "on", "true", "yes"}
@@ -47,6 +56,7 @@ class MigratedRuntimeTest(unittest.TestCase):
             [HOST],
         )
         host = group["hosts"][HOST]
+        self.assertEqual(host["dev_migrated_services"].keys(), SWITCHES.keys())
         volume = host["dev_migrated_volume"]
         self.assertEqual(volume["device"], "/dev/disk/by-id/scsi-0HC_Volume_107965345")
         self.assertEqual(host["bookmarks_state_dir"], "/var/lib/vps-dev/bookmarks-dev-fsn1-3")
@@ -121,14 +131,49 @@ class MigratedRuntimeTest(unittest.TestCase):
         self.assertTrue(evaluate(bind, item={"stdout_lines": ["2064:99", "2064:99"]}))
         self.assertFalse(evaluate(bind, item={"stdout_lines": ["2064:99", "2064:100"]}))
 
-    def test_only_migrated_host_preserves_conflicting_roles_and_root_lock(self):
-        held = ("dockerd", "dockergc", "heartbeat", "ports", "dbclient", "agents", "paseo",
-                "monitor", "browser", "session", "updates")
-        for name in held:
+    def runs(self, name, **values):
+        role = self.roles[name]
+        values = dict(values, ansible_check_mode=False)
+        for key, template in role.get("vars", {}).items():
+            if key.endswith("_enabled"):
+                values[key] = environment.from_string(template).render(**values)
+        return evaluate(role["when"], **values)
+
+    def test_each_service_has_its_own_switch(self):
+        for name in dict.fromkeys(SWITCHES.values()):
             with self.subTest(role=name):
-                condition = self.roles[name]["when"]
-                self.assertTrue(evaluate(condition, ansible_check_mode=False))
-                self.assertFalse(evaluate(condition, ansible_check_mode=False, dev_preserve_migrated_runtime=True))
+                self.assertTrue(self.runs(name))
+                self.assertFalse(self.runs(name, dev_preserve_migrated_runtime=True))
+        for switch, own in SWITCHES.items():
+            for name in dict.fromkeys(SWITCHES.values()):
+                with self.subTest(switch=switch, role=name):
+                    self.assertEqual(name == own, self.runs(
+                        name, dev_preserve_migrated_runtime=True, dev_migrated_services={switch: True}))
+
+        # Уборка Docker и сторож диска живут в одной роли, но включаются порознь.
+        variables = self.roles["dockergc"]["vars"]
+        for switch in ("dockergc", "diskguard"):
+            for key in ("dockergc", "diskguard"):
+                value = environment.from_string(variables[f"{key}_enabled"]).render(
+                    dev_preserve_migrated_runtime=True, dev_migrated_services={switch: True})
+                self.assertEqual(value.strip(), str(key == switch))
+
+        # Второй браузер на перенесённой машине не поднимается: порт занят.
+        sweep_only = self.roles["browser"]["vars"]["browser_sweep_only"]
+        self.assertEqual(environment.from_string(sweep_only).render(dev_preserve_migrated_runtime=True), "True")
+        self.assertEqual(environment.from_string(sweep_only).render(), "False")
+        tasks = load(ANSIBLE / "roles/browser/tasks/main.yml")
+        install = next(task for task in tasks if task.get("ansible.builtin.import_tasks") == "install.yml")
+        self.assertFalse(evaluate(install["when"], browser_sweep_only=True))
+        self.assertTrue(evaluate(install["when"], browser_sweep_only=False))
+
+    def test_only_migrated_host_preserves_conflicting_roles_and_root_lock(self):
+        everything = dict.fromkeys(SWITCHES, True)
+        for name in ("dockerd", "dbclient", "agents", "paseo", "monitor", "session"):
+            with self.subTest(role=name):
+                self.assertTrue(self.runs(name))
+                self.assertFalse(self.runs(name, dev_preserve_migrated_runtime=True,
+                                           dev_migrated_services=everything))
         for name in ("base", "firewall", "bookmarks", "logs", "mail", "style"):
             self.assertNotIn("dev_preserve_migrated_runtime", str(self.roles[name].get("when", "")))
 

@@ -4,7 +4,9 @@ Description=Ежедневная уборка Docker
 
 [Timer]
 OnCalendar={{ dockergc_oncalendar }}
-Persistent=true
+# Без Persistent: иначе включение таймера после простоя сразу запустило бы
+# пропущенный проход. Первый проход — по расписанию.
+Persistent=false
 
 [Install]
 WantedBy=timers.target

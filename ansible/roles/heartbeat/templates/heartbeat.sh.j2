@@ -19,6 +19,18 @@ if [ "$free_percent" -lt {{ heartbeat_disk_free_min_percent }} ]; then
     problems="${problems}на диске осталось ${free_percent}%; "
 fi
 
+{% for mount in heartbeat_data_mounts %}
+# Без проверки монтирования df ответил бы про корень, на котором лежит папка.
+if mountpoint -q {{ mount | quote }}; then
+    free_percent=$(( 100 - $(df --output=pcent {{ mount | quote }} | tail -1 | tr -dc '0-9') ))
+    if [ "$free_percent" -lt {{ heartbeat_disk_free_min_percent }} ]; then
+        problems="${problems}на томе {{ mount }} осталось ${free_percent}%; "
+    fi
+else
+    problems="${problems}том {{ mount }} не смонтирован; "
+fi
+
+{% endfor %}
 {% for svc in heartbeat_watched_services %}
 systemctl is-active --quiet {{ svc }} || problems="${problems}{{ svc }} не работает; "
 {% endfor %}

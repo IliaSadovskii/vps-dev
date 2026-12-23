@@ -11,13 +11,18 @@
 #
 #  1. Контейнер осиротевшего проекта: рабочий каталог compose-проекта
 #     (`com.docker.compose.project.working_dir`) физически исчез — это и
-#     есть «worktree задачи снесли». Контейнер снимается сразу, без
-#     выдержки: раз каталога нет, вернуться к работе с ним нельзя. Тома
-#     контейнера остаются (`rm -f` без `-v`, см. правило 5).
+#     есть «worktree задачи снесли». Остановленный контейнер снимается
+#     сразу, без выдержки: раз каталога нет, вернуться к работе с ним
+#     нельзя. Работающий остаётся: папка могла переехать, а служба живая.
+#     Тома контейнера остаются (`rm` без `-v`, см. правило 5).
 #  2. Любой другой остановленный контейнер — раз каталог проекта на месте,
 #     удаление откладывается на `DOCKERGC_EXITED_GRACE_HOURS`: время
 #     заметить неожиданное падение и посмотреть логи, прежде чем контейнер
 #     исчезнет.
+#     Перед любым сносом контейнера его `docker inspect` сохраняется в
+#     inspect/ рядом с журналом (только для root: в окружении бывают
+#     секреты) на `DOCKERGC_INSPECT_KEEP_DAYS` дней. Не сохранился —
+#     контейнер остаётся.
 #  3. Образ, собранный compose (`com.docker.compose.project` в его же
 #     Labels — у образов, просто скачанных с Docker Hub, такой метки нет),
 #     на который прямо сейчас не смотрит ни один контейнер (ни рабочий, ни
@@ -64,6 +69,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 
 EXITED_GRACE_H = float(os.environ.get("DOCKERGC_EXITED_GRACE_HOURS", "24"))
@@ -73,6 +79,9 @@ BUILDCACHE_MAX_AGE_H = float(os.environ.get("DOCKERGC_BUILDCACHE_MAX_AGE_HOURS",
 BUILDCACHE_MAX_SIZE = os.environ.get("DOCKERGC_BUILDCACHE_MAX_SIZE", "5GB")
 LOG_FILE = os.environ.get("DOCKERGC_LOG_FILE", "/var/lib/vps-dev/dockergc/dockergc.log")
 SEEN_FILE = os.path.join(os.path.dirname(LOG_FILE), "volumes-seen.json")
+INSPECT_DIR = os.path.join(os.path.dirname(LOG_FILE), "inspect")
+INSPECT_KEEP_DAYS = float(os.environ.get("DOCKERGC_INSPECT_KEEP_DAYS", "30"))
+STOPPED = ("exited", "created", "dead")
 KEEP_LABEL = "vps-dev.keep"
 # --dry-run (или DOCKERGC_DRY_RUN=1): показать, что снесётся, ничего не
 # трогая. Таймер его не передаёт; только руками, когда меняешь пороги.
@@ -167,6 +176,43 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+def container_name(c):
+    return (c.get("Name") or c["Id"][:12]).lstrip("/")
+
+
+def save_inspect(c):
+    os.makedirs(INSPECT_DIR, mode=0o700, exist_ok=True)
+    os.chmod(INSPECT_DIR, 0o700)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = os.path.join(INSPECT_DIR, f"{stamp}-{container_name(c)}-{c['Id'][:12]}.json")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump([c], f, ensure_ascii=False, indent=1)
+
+
+def purge_inspects():
+    if DRY_RUN or not os.path.isdir(INSPECT_DIR):
+        return
+    for entry in os.scandir(INSPECT_DIR):
+        if entry.is_file(follow_symlinks=False) and time.time() - entry.stat().st_mtime > INSPECT_KEEP_DAYS * 86400:
+            os.remove(entry.path)
+
+
+def remove_container(c, report):
+    """Снести остановленный контейнер, сохранив его описание. Без -f: если
+    он успел запуститься, Docker откажет, и контейнер останется."""
+    if not DRY_RUN:
+        try:
+            save_inspect(c)
+        except OSError as e:
+            report.append(f"контейнер {container_name(c)} оставлен: описание не сохранилось ({e})")
+            return False
+    res = mutate("rm", c["Id"])
+    if res.returncode:
+        report.append(f"контейнер {container_name(c)} не снят: {res.stderr.strip()[-200:]}")
+    return res.returncode == 0
+
+
 def reclaimed_total(res):
     for line in res.stdout.splitlines():
         if "Total" in line and ":" in line:
@@ -180,7 +226,10 @@ def main():
     report = []
     containers = docker_ps_all()
 
+    purge_inspects()
+
     # 1) Осиротевшие проекты: рабочего каталога compose-проекта уже нет.
+    removed = set()
     orphan_ids = set()
     orphan_projects = {}
     for c in containers:
@@ -189,35 +238,36 @@ def main():
         project = labels.get("com.docker.compose.project")
         if workdir and project and not os.path.isdir(workdir):
             orphan_ids.add(c["Id"])
-            orphan_projects.setdefault(project, {"workdir": workdir, "n": 0})
-            orphan_projects[project]["n"] += 1
+            info = orphan_projects.setdefault((project, workdir), {"n": 0, "alive": []})
+            if c.get("State", {}).get("Status") not in STOPPED:
+                info["alive"].append(container_name(c))
+            elif remove_container(c, report):
+                removed.add(c["Id"])
+                info["n"] += 1
 
-    for cid in orphan_ids:
-        mutate("rm", "-f", cid)
-    for project, info in orphan_projects.items():
-        report.append(
-            f"проект «{project}»: папки {info['workdir']} больше нет — "
-            f"контейнеров {info['n']}, тома оставлены"
-        )
+    for (project, workdir), info in orphan_projects.items():
+        if info["n"]:
+            report.append(f"проект «{project}»: папки {workdir} больше нет — "
+                          f"снято контейнеров {info['n']}, тома оставлены")
+        if info["alive"]:
+            report.append(f"проект «{project}»: папки {workdir} больше нет, но контейнеры "
+                          f"работают — оставлены: {', '.join(info['alive'])}")
 
     # 2) Остальные остановленные контейнеры — по выдержке.
-    grace_removed = set()
+    grace_removed = []
     for c in containers:
-        if c["Id"] in orphan_ids:
-            continue
         state = c.get("State", {})
-        if state.get("Status") not in ("exited", "created", "dead"):
+        if c["Id"] in orphan_ids or state.get("Status") not in STOPPED:
             continue
         hours = age_hours(state.get("FinishedAt")) or age_hours(c.get("Created"))
-        if hours is not None and hours >= EXITED_GRACE_H:
-            mutate("rm", c["Id"])
-            grace_removed.add(c["Id"])
+        if hours is not None and hours >= EXITED_GRACE_H and remove_container(c, report):
+            removed.add(c["Id"])
+            grace_removed.append(container_name(c))
     if grace_removed:
-        names = [(c.get("Name") or c["Id"][:12]).lstrip("/") for c in containers if c["Id"] in grace_removed]
-        report.append(f"остановленные контейнеры старше {EXITED_GRACE_H:.0f} ч: {', '.join(names)}")
+        report.append(f"остановленные контейнеры старше {EXITED_GRACE_H:.0f} ч: {', '.join(grace_removed)}")
 
     # Что осталось после правил 1–2: на эти образы и тома ещё смотрят.
-    remaining = [c for c in containers if c["Id"] not in orphan_ids and c["Id"] not in grace_removed]
+    remaining = [c for c in containers if c["Id"] not in removed]
     used_images = {c["Image"] for c in remaining}
     used_volumes = {m.get("Name") for c in remaining for m in c.get("Mounts", []) if m.get("Type") == "volume"}
 

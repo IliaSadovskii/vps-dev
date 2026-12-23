@@ -5,7 +5,9 @@ Description=Сторож диска, раз в час
 [Timer]
 OnCalendar={{ diskguard_oncalendar }}
 RandomizedDelaySec=5min
-Persistent=true
+# Без Persistent: иначе включение таймера после простоя сразу запустило бы
+# пропущенный проход. Первый проход — по расписанию.
+Persistent=false
 
 [Install]
 WantedBy=timers.target

@@ -25,6 +25,9 @@ heartbeat_interval: "5min"
 # перестанет запускаться.
 heartbeat_disk_free_min_percent: 10
 
+# Тома с данными помимо корня: тот же порог, и ещё — смонтированы ли.
+heartbeat_data_mounts: "{{ [dev_migrated_volume.mountpoint] if dev_migrated_volume is defined else [] }}"
+
 # Ключевые службы, без которых машина фактически не работает по назначению.
 # docker держит все контейнеры (дашборд, почта и так далее), tailscaled —
 # единственный вход на машину: наружу не смотрит ничего, кроме частной сети

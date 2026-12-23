@@ -20,12 +20,17 @@
 #       - ни один работающий контейнер не поднят из неё и не подключает
 #         её томом (полоса контура поднимается из папки платформы, а код
 #         берёт из копии), ни один процесс не стоит в ней рабочим каталогом;
-#       - в git ничего не теряется: нет незакоммиченных правок и
-#         неотслеживаемых файлов, нет коммитов вне веток и удалённого
-#         репозитория, нет stash у самостоятельного клона. У worktree
-#         коммиты живут в основном репозитории и с копией не пропадают.
-#     Копию с несохранённой работой сторож не трогает никогда — только
-#     называет в журнале и в уведомлении. В /tmp смотрит лишь на каталоги
+#       - всё её содержимое лежит в git-копиях: она сама или папки внутри
+#         неё. Папку без git или с файлами мимо git сторож не удаляет;
+#       - ни в одной из этих git-копий ничего не теряется: нет
+#         незакоммиченных правок и неотслеживаемых файлов, нет коммитов вне
+#         веток и удалённого репозитория, нет stash у самостоятельного
+#         клона. У worktree коммиты живут в основном репозитории и с копией
+#         не пропадают — если тот сам не внутри удаляемой папки;
+#       - нет дампов и архивов баз. git status не видит файлы из
+#         .gitignore, поэтому их ищем по именам (DUMP, MAYBE_DUMP).
+#     Остальное сторож не трогает никогда — только называет в журнале и в
+#     уведомлении. В /tmp смотрит лишь на каталоги
 #     верхнего уровня с .git: прочий мусор /tmp — забота systemd-tmpfiles.
 #     Копии рабочих мест Paseo (PASEO_DIR, его worktrees.root:
 #     <корень>/<хеш проекта>/<имя>) сторож не сносит никогда: их убирает
@@ -37,7 +42,7 @@
 #     копии он снимает правилом «осиротевший проект», именованные тома —
 #     нет. Их убирает проект.
 #
-#  2. Заполненность. Выше THRESHOLD процентов — жёсткий проход: весь кэш
+#  2. Заполненность корня. Выше THRESHOLD процентов — жёсткий проход: весь кэш
 #     сборки и все образы без контейнеров (`vps-dev-docker-gc --hard`),
 #     кэши npm и npx (`vps-dev-cache-gc`). Именованные тома жёсткий проход
 #     не трогает: заполненный диск — повод перекачать образы, но не терять
@@ -46,11 +51,16 @@
 #     что убрано. Если и после прохода выше порога — второе уведомление
 #     с крупнейшими каталогами, не чаще NOTIFY_EVERY_HOURS.
 #
+#  3. Заполненность томов с данными (DATA_MOUNTS) — только уведомление, не
+#     чаще NOTIFY_EVERY_HOURS: Docker и кэши лежат на корне, уборка том
+#     не освободит, а что на нём лишнее, решает владелец.
+#
 # --dry-run: показать, что снеслось бы, ничего не трогая.
 
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +70,7 @@ from datetime import datetime, timezone
 THRESHOLD = int(os.environ.get("DISKGUARD_THRESHOLD_PERCENT", "80"))
 IDLE_HOURS = float(os.environ.get("DISKGUARD_IDLE_HOURS", "24"))
 STANDS_DIRS = os.environ.get("DISKGUARD_STANDS_DIRS", "/projects/.stands").split()
+DATA_MOUNTS = os.environ.get("DISKGUARD_DATA_MOUNTS", "").split()
 PASEO_DIR = os.environ.get("DISKGUARD_PASEO_DIR", "")
 TMP_DIR = os.environ.get("DISKGUARD_TMP_DIR", "/tmp")
 DEPLOY_USER = os.environ.get("DISKGUARD_DEPLOY_USER", "dev")
@@ -73,16 +84,23 @@ DRY_RUN = "--dry-run" in sys.argv
 DEPLOY_UID = pwd.getpwnam(DEPLOY_USER).pw_uid
 SKIP_SCAN = ("node_modules", "vendor")
 KEEP_MARKER = ".stand-keep"
+PACKED = r"(\.(gz|zst|xz|bz2|lz4|zip))"
+# Дамп или каталог базы — держит папку, даже если записан в git.
+DUMP = re.compile(rf"\.(dump|pgdump|rdb){PACKED}?$|\.sql{PACKED}$|^(toc\.dat|PG_VERSION)$", re.I)
+# Может быть и дампом, и обычным файлом проекта (миграция, архив с
+# картинками) — держит папку, только если в git его нет.
+MAYBE_DUMP = re.compile(rf"\.(sql|bak|db|sqlite3?)$|\.tar{PACKED}?$|\.(tgz|zip|7z)$", re.I)
 
 
 def sh(*args, user=None):
     if user:
         args = ("runuser", "-u", user, "--", *args)
-    return subprocess.run(list(args), capture_output=True, text=True)
+    # surrogateescape: имя файла не в UTF-8 не должно ронять проход.
+    return subprocess.run(list(args), capture_output=True, text=True, errors="surrogateescape")
 
 
-def usage():
-    st = os.statvfs("/")
+def usage(path="/"):
+    st = os.statvfs(path)
     total = st.f_blocks * st.f_frsize
     free = st.f_bavail * st.f_frsize
     used = total - st.f_bfree * st.f_frsize
@@ -136,28 +154,84 @@ def inside(child, parent):
     return child == parent or child.startswith(parent.rstrip("/") + "/")
 
 
-def git_unsaved(path):
-    """Почему копию нельзя сносить (пустая строка — можно)."""
+def git_in(path, *args):
     # .git копии могут писать контейнеры проекта (том .:/app), а git читает
     # из .git/config команды и сам их запускает. Отключаем то, что status и
     # остальные вызовы ниже исполнили бы: fsmonitor, хуки (post-index-change
     # при обновлении индекса) и саму запись индекса. Фильтры из .gitattributes
     # так не закрываются — остаток риска, принятый 26.10.2026.
-    git = lambda *a: sh("git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                        "-c", "core.hooksPath=/dev/null", "-C", path, *a, user=DEPLOY_USER)
-    status = git("status", "--porcelain")
+    return sh("git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+              "-c", "core.hooksPath=/dev/null", "-C", path, *args, user=DEPLOY_USER)
+
+
+def git_common_dir(repo):
+    res = git_in(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return os.path.realpath(res.stdout.rstrip("\n")) if res.returncode == 0 else ""
+
+
+def git_unsaved(repo, root):
+    """Почему git-копию repo нельзя сносить вместе с папкой root (пустая строка — можно)."""
+    top = git_in(repo, "rev-parse", "--show-toplevel")
+    common = git_common_dir(repo)
+    # Повреждённый .git: git молча нашёл бы репозиторий уровнем выше.
+    if top.returncode != 0 or not common or os.path.realpath(top.stdout.rstrip("\n")) != os.path.realpath(repo):
+        return "git не читается"
+    status = git_in(repo, "status", "--porcelain")
     if status.returncode != 0:
         return "git не читается"
     if status.stdout.strip():
         return "незакоммиченные правки"
-    if not git("branch", "-a", "--contains", "HEAD").stdout.strip() and git("rev-parse", "HEAD").returncode == 0:
+    if (not git_in(repo, "branch", "-a", "--contains", "HEAD").stdout.strip()
+            and git_in(repo, "rev-parse", "HEAD").returncode == 0):
         return "коммиты вне веток"
-    if os.path.isdir(os.path.join(path, ".git")):  # самостоятельный клон, не worktree
-        if git("log", "--branches", "--not", "--remotes", "-1", "--format=%h").stdout.strip():
+    if inside(common, os.path.realpath(root)):  # репозиторий уходит вместе с папкой
+        if git_in(repo, "log", "--branches", "--not", "--remotes", "-1", "--format=%h").stdout.strip():
             return "коммиты не отправлены"
-        if git("stash", "list").stdout.strip():
+        if git_in(repo, "stash", "list").stdout.strip():
             return "есть stash"
     return ""
+
+
+def keep_reason(path):
+    """Почему папку нельзя сносить (пустая строка — можно) и git-копии в ней."""
+    owner, repos, loose, dump, maybe, errors = {}, [], "", "", {}, []
+    for root, dirs, files in os.walk(path, onerror=errors.append):
+        repo = owner.pop(root, None)
+        if ".git" in dirs or ".git" in files:
+            repo = root
+            repos.append(repo)
+            if ".git" in dirs:
+                dirs.remove(".git")
+        for name in dirs:
+            owner[os.path.join(root, name)] = repo
+        if repo is None:
+            loose = loose or next((os.path.join(root, f) for f in files), "")
+        elif set(SKIP_SCAN) & set(os.path.relpath(root, repo).split(os.sep)):
+            continue  # пакеты: свои .sql и архивы ставятся заново
+        for name in files:
+            if DUMP.search(name):
+                dump = dump or os.path.join(root, name)
+            elif repo is not None and MAYBE_DUMP.search(name):
+                maybe.setdefault(repo, []).append(os.path.join(root, name))
+    if errors:
+        return "папка не читается целиком", repos
+    if not repos:
+        return "не git-копия", repos
+    if dump:
+        return f"дамп или база: {os.path.relpath(dump, path)}", repos
+    if loose:
+        return f"есть файлы вне git: {os.path.relpath(loose, path)}", repos
+    for repo in repos:
+        where = "" if repo == path else f" в {os.path.relpath(repo, path)}"
+        reason = git_unsaved(repo, path)
+        if reason:
+            return reason + where, repos
+        if repo in maybe:
+            tracked = set(git_in(repo, "ls-files", "-z").stdout.split("\0"))
+            for file in maybe[repo]:
+                if os.path.relpath(file, repo) not in tracked:
+                    return f"возможный дамп или архив не в git: {os.path.relpath(file, path)}", repos
+    return "", repos
 
 
 def subdirs(base):
@@ -200,21 +274,19 @@ def sweep_stands(report):
             continue
         if recently_touched(path):
             continue
-        is_git = os.path.exists(os.path.join(path, ".git"))
-        reason = git_unsaved(path) if is_git else ""
+        reason, repos = keep_reason(path)
         if reason:
-            kept.append(f"{path} ({reason})")
+            kept.append(f"{path} ({reason})".encode(errors="replace").decode())
             continue
-        common = ""
-        if is_git and os.path.isfile(os.path.join(path, ".git")):
-            res = sh("git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir", user=DEPLOY_USER)
-            common = res.stdout.strip()
+        # Основные репозитории вне папки: в них останутся записи о worktree.
+        commons = {git_common_dir(repo) for repo in repos}
+        commons = {c for c in commons if c and not inside(c, os.path.realpath(path))}
         size = du(path)
         if DRY_RUN:
             print(f"(dry-run) rm -rf {path}  # {gb(size)}")
         else:
             shutil.rmtree(path, ignore_errors=True)
-            if common:
+            for common in sorted(commons):
                 # Запись о worktree в основном репозитории — иначе git
                 # считал бы его живым и не дал бы взять ту же ветку.
                 sh("git", "--git-dir", common, "worktree", "prune", user=DEPLOY_USER)
@@ -259,6 +331,25 @@ def load_state():
         return {}
 
 
+def watch_data_mounts(state, report):
+    """Тома с данными: только сказать, ничего не убирая."""
+    notified = state.setdefault("data_notified", {})
+    for mount in DATA_MOUNTS:
+        if not os.path.ismount(mount):
+            text = f"том {mount} не смонтирован"
+        else:
+            percent, free = usage(mount)
+            if percent < THRESHOLD:
+                notified.pop(mount, None)
+                continue
+            text = f"том {mount} занят на {percent}% (порог {THRESHOLD}%), свободно {gb(free)}"
+        if time.time() - notified.get(mount, 0) >= NOTIFY_EVERY_H * 3600:
+            report.append(text)
+            notify(f"{HOST}: {text}", "Сторож том с данными не чистит: что на нём лишнее, решает владелец.",
+                   priority="high")
+            notified[mount] = time.time()
+
+
 def main():
     report = []
     state = load_state()
@@ -272,7 +363,7 @@ def main():
     # Оставленные копии называем, только когда есть о чём говорить и так:
     # иначе одна и та же строка ложилась бы в журнал каждый час.
     if kept and (swept or hard or DRY_RUN):
-        report.append("копии не тронуты давно, но в них несохранённая работа — оставлены: " + ", ".join(kept))
+        report.append("копии давно не тронуты, но сносить их нельзя — оставлены: " + ", ".join(kept))
     if hard or DRY_RUN:
         copies = list(paseo_copies())
         if copies:
@@ -296,6 +387,8 @@ def main():
                        "Уборка сделала всё, что можно без данных стендов. Крупнейшее: " + top_dirs(),
                        priority="high")
                 state["still_full_notified"] = time.time()
+
+    watch_data_mounts(state, report)
 
     for line in report:
         print(line)
