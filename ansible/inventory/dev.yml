@@ -23,6 +23,14 @@ all:
         # на весь парк.
         base_root_password: "{{ lookup('env', 'VPS_DEV_ROOT_PASSWORD') | default('', true) }}"
 
+        # Тема уведомлений ntfy: одна на heartbeat, сторожа диска и ночную
+        # копию. В секрет её вписывают и адресом («https://ntfy.sh/тема») —
+        # очищаем здесь, один раз; что получилось, проверяет site.yml.
+        ntfy_topic: >-
+          {{ lookup('env', 'VPS_DEV_NTFY_TOPIC') | default('', true) | trim
+             | regex_replace('(?i)^(https?://)?(ntfy\.sh/)*', '')
+             | regex_replace('^/+|/+$', '') }}
+
         # ═══ Как подключаться ════════════════════════════════════════════
 
         # Куда подключаться по умолчанию. Обвязка почти всегда перебивает это

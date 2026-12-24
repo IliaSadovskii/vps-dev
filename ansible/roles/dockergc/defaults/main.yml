@@ -11,7 +11,7 @@ dockergc_install_dir: /usr/local/bin
 dockergc_state_dir: /var/lib/vps-dev/dockergc
 dockergc_log_file: "{{ dockergc_state_dir }}/dockergc.log"
 
-# Неприкосновенные compose-проекты (можно с *): их контейнеры и образы уборка
+# Неприкосновенные compose-проекты (можно с *): их контейнеры и образы с именем уборка
 # не сносит, даже давно остановленные, а сторож не чистит их папки. Свои у
 # каждой машины — servers.yml.
 dockergc_keep_projects: []
@@ -98,7 +98,7 @@ diskguard_log_file: "{{ dockergc_state_dir }}/diskguard.log"
 
 # Канал уведомлений — тот же ntfy, что у heartbeat; нового не заводим.
 # Пустой топик — уведомлений нет, сторож только пишет журнал.
-diskguard_ntfy_topic: "{{ ntfy_topic | default(lookup('env', 'VPS_DEV_NTFY_TOPIC'), true) }}"
+diskguard_ntfy_topic: "{{ ntfy_topic | default('', true) }}"
 diskguard_ntfy_url: "{{ heartbeat_ntfy_url | default('https://ntfy.sh') }}/{{ diskguard_ntfy_topic }}"
 
 # ═══ Журналы ═══════════════════════════════════════════════════════════
