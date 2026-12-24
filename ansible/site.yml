@@ -227,8 +227,9 @@
     # ровно поэтому на хост, а не в контейнер.
     - role: agents
       tags: [agents]
-      # Не обновляем CLI под живыми агентами и не меняем перенесённый config.toml.
+      # Уже стоящие CLI роль не обновляет; config.toml Codex дополняет своими ключами.
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
+            or ((dev_migrated_services | default({})).agents | default(false) | bool)
 
     # Клиент к CLI агентов: веб и телефон вместо SSH-сессии. После agents:
     # находит CLI на общем $PATH и их логин. Роль же убирает с машины
@@ -236,6 +237,11 @@
     - role: paseo
       tags: [paseo]
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
+            or ((dev_migrated_services | default({})).paseo | default(false) | bool)
+      vars:
+        # На перенесённой машине юнит кладём, а службу не трогаем: под ней
+        # работают агенты. Новый юнит вступает в силу при перезагрузке.
+        paseo_manage_service: "{{ not (dev_preserve_migrated_runtime | default(false) | bool) }}"
 
     # Терминал в браузере — с дашборда, без SSH-клиента. Открывается в
     # /projects и работает под тем же пользователем, что paseo: вход в CLI

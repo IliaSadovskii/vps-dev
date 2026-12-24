@@ -1,0 +1,37 @@
+# cloud-init у Hetzner ставит правило udev, которое будит его на каждое новое
+# сетевое устройство. На этой машине их создаёт Docker: каждый контейнер — это
+# обращение к серверу метаданных, секунды процессора и упавшая служба
+# cloud-init-hotplugd. Карты сети на ходу не меняются, следить не за чем.
+
+- name: Есть ли cloud-init
+  ansible.builtin.stat:
+    path: /etc/cloud/cloud.cfg.d
+  register: base_cloud_init
+
+- name: Настраивать сеть только при загрузке
+  # Списком, а не вычитанием: cloud-init берёт его вместо списка провайдера.
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-vps-dev-no-hotplug.cfg
+    content: |
+      # Управляется Ansible: roles/base/tasks/cloud-init.yml
+      updates:
+        network:
+          when: [boot-new-instance, boot]
+    owner: root
+    group: root
+    mode: '0644'
+  when: base_cloud_init.stat.exists
+
+- name: Убрать уже стоящее правило udev
+  # При загрузке cloud-init снял бы его и сам; здесь — чтобы не ждать.
+  ansible.builtin.file:
+    path: /etc/udev/rules.d/90-cloud-init-hook-hotplug.rules
+    state: absent
+  register: base_hotplug_rule
+
+# Намеренно не обработчик: обработчик не сработал бы при обрыве прогона, а правило уже удалено.
+- name: Перечитать правила udev  # noqa: no-handler
+  ansible.builtin.command:
+    cmd: udevadm control --reload-rules
+  changed_when: true
+  when: base_hotplug_rule is changed

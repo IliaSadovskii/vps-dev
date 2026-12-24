@@ -42,6 +42,8 @@ all:
             diskguard: false           # без dockergc Docker не чистит
             browser_tabs_sweep: false  # только таймер, без второго браузера
             updates: false
+            paseo: true                # работающий не перезапускает: юнит ждёт перезагрузки
+            agents: false              # поставит Gemini и OpenCode в ~/.npm-global
           bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3
           dev_migrated_volume:
             device: /dev/disk/by-id/scsi-0HC_Volume_107965345
@@ -50,10 +52,6 @@ all:
               /home/dev/.paseo: vps-dev-data/paseo-handoff-r3-20261223-012644-ee21fc/tree/home/dev/.paseo
               /home/dev/.claude: vps-dev-data/paseo-handoff-r3-20261223-012644-ee21fc/tree/home/dev/.claude
               /home/dev/.codex: vps-dev-data/paseo-handoff-r3-20261223-012644-ee21fc/tree/home/dev/.codex
-              /var/lib/docker/volumes/blind-pereezd_garage-data/_data: vps-dev-data/docker-volumes/blind-pereezd_garage-data
-              /var/lib/docker/volumes/blind-pereezd_garage-meta/_data: vps-dev-data/docker-volumes/blind-pereezd_garage-meta
-              /var/lib/docker/volumes/blind-pereezd_postgres-data/_data: vps-dev-data/docker-volumes/blind-pereezd_postgres-data
-              /var/lib/docker/volumes/blind-pereezd_redis-data/_data: vps-dev-data/docker-volumes/blind-pereezd_redis-data
               /var/lib/docker/volumes/listate-b_garage-data/_data: vps-dev-data/docker-volumes/listate-b_garage-data
               /var/lib/docker/volumes/listate-b_garage-meta/_data: vps-dev-data/docker-volumes/listate-b_garage-meta
               /var/lib/docker/volumes/listate-b_postgres-data/_data: vps-dev-data/docker-volumes/listate-b_postgres-data
@@ -62,8 +60,6 @@ all:
               /var/lib/docker/volumes/listate-contour_crm-redis-data/_data: vps-dev-data/docker-volumes/listate-contour_crm-redis-data
               /var/lib/docker/volumes/listate-platform-app_postgres-data/_data: vps-dev-data/docker-volumes/listate-platform-app_postgres-data
               /var/lib/docker/volumes/listate_redis-data/_data: vps-dev-data/docker-volumes/listate_redis-data
-              /var/lib/docker/volumes/pereezd-source-data/_data: vps-dev-data/docker-volumes/pereezd-source-data
-              /var/lib/docker/volumes/pereezd-source-meta/_data: vps-dev-data/docker-volumes/pereezd-source-meta
               /var/lib/docker/volumes/restway_db/_data: vps-dev-data/docker-volumes/restway_db
               /var/lib/docker/volumes/vps-dev-mail_vps-dev-mail-data/_data: vps-dev-data/docker-volumes/vps-dev-mail_vps-dev-mail-data
             paths:

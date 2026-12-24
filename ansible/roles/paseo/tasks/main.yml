@@ -176,13 +176,23 @@
   check_mode: false
   when: ansible_check_mode
 
+- name: Демон включён на загрузку, работающий не тронут
+  ansible.builtin.systemd:
+    name: paseo
+    enabled: true
+  when:
+    - not (paseo_manage_service | bool)
+    - not (ansible_check_mode and not (paseo_unit_exists.stat.exists | default(false)))
+
 - name: Демон включён и работает
   # Перезапуск нужен только при установке пакета или изменении юнита.
   ansible.builtin.systemd:
     name: paseo
     enabled: true
     state: "{{ 'restarted' if (paseo_installed.changed | default(false) or paseo_unit.changed) else 'started' }}"
-  when: not (ansible_check_mode and not (paseo_unit_exists.stat.exists | default(false)))
+  when:
+    - paseo_manage_service | bool
+    - not (ansible_check_mode and not (paseo_unit_exists.stat.exists | default(false)))
 
 - name: Демон слушает порт
   # systemd считает службу запущенной сразу после exec: если новая версия
@@ -192,7 +202,7 @@
     host: 127.0.0.1
     port: "{{ paseo_port }}"
     timeout: 120
-  when: not ansible_check_mode
+  when: paseo_manage_service | bool and not ansible_check_mode
 
 - name: Куда смотреть
   ansible.builtin.debug:
