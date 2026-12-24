@@ -40,8 +40,8 @@ all:
             # контейнеры остались бы остановленными и через сутки ушли бы.
             dockergc: false
             diskguard: false           # без dockergc Docker не чистит
-            browser_tabs_sweep: false  # только таймер, без второго браузера
-            updates: false
+            browser_tabs_sweep: true   # только таймер, без второго браузера
+            updates: true
             paseo: true                # работающий не перезапускает: юнит ждёт перезагрузки
             agents: false              # поставит Gemini и OpenCode в ~/.npm-global
           bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3

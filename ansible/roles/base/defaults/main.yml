@@ -57,6 +57,14 @@ base_fail2ban_maxretry: 10
 base_fail2ban_findtime: 10m
 base_fail2ban_bantime: 15m
 
+# Обновления безопасности (tasks/upgrades.yml): списки пакетов и следом сами
+# пакеты. Ночью по UTC, после ночных копий.
+base_apt_update_oncalendar: "*-*-* 04:50:00"
+base_apt_upgrade_oncalendar: "*-*-* 05:05:00"
+# Кого needrestart не перезапускает после обновления библиотек: контейнеры,
+# сессии агентов и терминала, а также работу, которую нельзя рвать посередине.
+base_needrestart_keep: [docker, containerd, paseo, dinotty, vps-dev-code, vps-dev-backup, vps-dev-update-run]
+
 # Каталог, где будут жить репозитории проектов. Он же подмонтирован
 # в дом пользователя (почему — tasks/projects-dir.yml).
 base_projects_dir: /projects
