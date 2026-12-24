@@ -277,7 +277,7 @@
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
             or ((dev_migrated_services | default({})).browser_tabs_sweep | default(false) | bool)
       vars:
-        # На перенесённой машине браузер уже держит vps-browser-acceptance
+        # На перенесённой машине браузер уже держит постоянный vps-browser, поднятый вручную
         # на том же порту: второй не поднимаем, только таймер уборки вкладок.
         browser_sweep_only: "{{ dev_preserve_migrated_runtime | default(false) | bool }}"
 

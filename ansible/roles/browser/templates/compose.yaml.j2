@@ -19,6 +19,12 @@
 #                         фоллбэк на WebGL отключён, и браузер виснет и падает
 #                         сам на себе даже в одиночной сессии, без единой
 #                         открытой страницы с картинками
+#   --proxy-server, --proxy-bypass-list, --host-resolver-rules,
+#   --force-webrtc-…      наружу браузер не ходит: открывается только
+#                         http://localhost:<порт>, даже 127.0.0.1 — нет. Прокси
+#                         указан на закрытый порт, имена не разрешаются,
+#                         WebRTC не обходит прокси
+#   остальные --disable-* сам Chromium тоже ничего не запрашивает в фоне
 name: vps-browser
 
 services:
@@ -47,7 +53,25 @@ services:
         --remote-debugging-address={{ browser_cdp_host }}
         --remote-debugging-port={{ browser_cdp_port }}
         --user-data-dir=/home/pwuser/profile
-        about:blank
+        --no-startup-window
+        --no-first-run
+        --no-default-browser-check
+        --disable-background-networking
+        --disable-component-update
+        --disable-notifications
+        --disable-sync
+        --disable-quic
+        --disable-client-side-phishing-detection
+        --disable-default-apps
+        --disable-extensions
+        --disable-component-extensions-with-background-pages
+        --disable-features=MediaRouter,DialMediaRouteProvider,Translate,OptimizationHints,AutofillServerCommunication
+        --enable-automation
+        --metrics-recording-only
+        --proxy-server=http://127.0.0.1:9
+        '--proxy-bypass-list=127.0.0.1;localhost;[::1]'
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'
+        --force-webrtc-ip-handling-policy=disable_non_proxied_udp
     logging:
       driver: json-file
       options:
