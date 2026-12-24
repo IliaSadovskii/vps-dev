@@ -35,15 +35,15 @@ all:
           dev_migrated_services:
             heartbeat: true
             ports: true
-            # Уборка Docker и кэшей. Включать, когда решена судьба второго контура
-            # Tepshi (restway, restway-server): его остановленные контейнеры
-            # уборка снесла бы через сутки, а потом и образы.
-            dockergc: false
-            diskguard: false           # без dockergc Docker не чистит
+            dockergc: true             # Docker и кэши; кого не трогать — ниже
+            diskguard: true
             browser_tabs_sweep: true   # только таймер, без второго браузера
             updates: true
             paseo: true                # работающий не перезапускает: юнит ждёт перезагрузки
             agents: false              # поставит Gemini и OpenCode в ~/.npm-global
+          # Контуры и стенды, которые переживают остановку. restway-server —
+          # второй контур Tepshi: выключен, но нужен.
+          dockergc_keep_projects: [listate, listate-b, "listate-contour*", restway-menu, restway-server]
           bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3
           # Ночная копия (roles/backup): своё у этой машины.
           # Фото проектов: тома хранилищ, у которых нет другой копии.

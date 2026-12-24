@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Примеры решений уборки Docker (vps-dev-docker-gc): что она сносит.
 # Именованные тома проектов не удаляет никогда —
-# ни при исчезнувшей папке, ни в жёстком проходе; контейнеры исчезнувших
-# папок снимает без томов, а работающие не трогает; безымянные тома без контейнеров — через сутки.
+# ни при исчезнувшей папке, ни в жёстком проходе; давно остановленные
+# контейнеры снимает без томов, а работающие и неприкосновенные не трогает; безымянные тома без контейнеров — через сутки.
 # Настоящий Docker не вызывается: скрипт ходит в поддельный `docker`,
 # который отвечает из файла состояния и записывает, что снесено.
 set -euo pipefail
@@ -15,7 +15,7 @@ mkdir "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env python3
 # Поддельный docker: состояние — JSON в $FAKE_DOCKER_STATE
-# ({"containers": [...], "volumes": [...]}), снесённое пишется в него же.
+# ({"containers": [...], "volumes": [...], "images": [...]}), снесённое пишется в него же.
 import json, os, sys
 path = os.environ["FAKE_DOCKER_STATE"]
 st = json.load(open(path))
@@ -39,6 +39,13 @@ elif a[:2] == ["volume", "inspect"]:
 elif a[:2] == ["volume", "rm"]:
     st["volumes"] = [v for v in st["volumes"] if v["Name"] not in a[2:]]
     save()
+elif a[:1] == ["images"]:
+    out = [i["Id"] for i in st.get("images", [])]
+elif a[:2] == ["image", "inspect"]:
+    print(json.dumps([i for i in st["images"] if i["Id"] in a[2:]]))
+elif a[:1] == ["rmi"]:
+    st["images"] = [i for i in st["images"] if not set(a[1:]) & {i["Id"], *i["RepoTags"]}]
+    save()
 elif a[:1] == ["rm"]:
     st["containers"] = [c for c in st["containers"] if c["Id"] not in a[1:]]
     save()
@@ -49,6 +56,7 @@ chmod +x "$tmp/bin/docker"
 old="2026-01-01T00:00:00Z"
 bad=0
 count=0
+touch -d "$old" "$tmp/docker.pid"   # Docker работает давно
 
 # container <id> <проект> <папка> <том> [состояние]: JSON контейнера compose.
 container() {
@@ -77,6 +85,7 @@ gc() {
     local name=$1
     shift
     FAKE_DOCKER_STATE="$tmp/$name/state.json" DOCKERGC_LOG_FILE="$tmp/$name/log/dockergc.log" \
+        DOCKERGC_PID_FILE="$tmp/docker.pid" DOCKERGC_KEEP_PROJECTS="proj-held proj-lane*" \
         DOCKERGC_VOLUME_GRACE_HOURS=24 PATH="$tmp/bin:$PATH" python3 -I "$gc" "$@" > "$tmp/$name/out" 2>&1 \
         || { echo "  ✖ $name: уборка упала: $(cat "$tmp/$name/out")"; bad=1; }
 }
@@ -135,7 +144,7 @@ state gone "" "$(volume proj-done_data proj-done), $(volume proj-done_cache proj
 gc gone; later gone; gc gone; later gone; gc gone
 volumes gone "proj-done_cache proj-done_data" "папки нет, контейнеров нет"
 
-# 3. Контейнер исчезнувшей папки снимается сразу, его именованные тома остаются.
+# 3. Давно остановленный контейнер исчезнувшей папки снимается, его именованные тома остаются.
 case_dir orphan
 state orphan "$(container c5 proj-gone "$tmp/orphan/nowhere" proj-gone_data exited)" "$(volume proj-gone_data proj-gone)"
 gc orphan
@@ -177,6 +186,24 @@ case_dir alive
 state alive "$(container c9 proj-alive "$tmp/alive/nowhere" proj-alive_data)" "$(volume proj-alive_data proj-alive)"
 gc alive; gc alive --hard
 containers alive "c9" "работающий контейнер исчезнувшей папки"
+
+# 8. Неприкосновенный проект, остановленный давно: контейнеры и образы
+#    остаются и без папки, и в жёстком проходе; у соседа — уходят.
+case_dir held
+image() { # image <id> <проект в метке> <имя образа>
+    printf '{"Id": "%s", "Created": "%s", "RepoTags": ["%s:latest"], "Config": {"Labels":
+      {"com.docker.compose.project": "%s", "com.docker.compose.service": "app"}}}' "$1" "$old" "$3" "$2"
+}
+printf '{"containers": [%s, %s, %s], "volumes": [], "images": [%s, %s, %s]}' \
+    "$(container h1 proj-held "$tmp/held/nowhere" x exited)" "$(container h2 proj-lane-a "$tmp/held" x exited)" \
+    "$(container n1 proj-other "$tmp/held" x exited)" \
+    "$(image i1 proj-held proj-held-app)" "$(image i2 proj-other proj-lane-a-app)" \
+    "$(image i3 proj-other proj-other-app)" > "$tmp/held/state.json"
+gc held; gc held --hard
+containers held "h1 h2" "неприкосновенные проекты, остановленные давно"
+images=$(python3 -I -c 'import json,sys; print(*[i["Id"] for i in json.load(open(sys.argv[1]))["images"]])' "$tmp/held/state.json")
+count=$((count + 1))
+[ "$images" = "i1 i2" ] || { echo "  ✖ held: ждали образов «i1 i2», осталось «$images»"; bad=1; }
 
 if [ "$bad" -ne 0 ]; then
     exit 1
