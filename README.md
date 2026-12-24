@@ -814,7 +814,8 @@ git restore --source refs/backup/worktrees/НОМЕР-ИМЯ/changes -- .     # 
 ```
 
 - Сервера нет — вместо `clone` сделай `git init`: в bundle вся история.
-- `repo.bundle` нет — не было ничего сверх основной ветки.
+- `repo.bundle` нет — не было ничего сверх основной ветки. Ветки, целиком вошедшие
+  в неё, в bundle тоже не попадают; их имена и коммиты — в `info.json`.
 - Каталога репозитория в копии `git` нет — git его не прочитал, и он скопирован
   файлами: `sudo vps-dev-backup restore /projects/ИМЯ`.
 
