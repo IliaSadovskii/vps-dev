@@ -148,6 +148,10 @@ echo "→ Проверяю, как часто heartbeat напоминает о 
 "${ROOT_DIR}/scripts/test-heartbeat.sh"
 
 echo ""
+echo "→ Проверяю ночную копию: восстановление, сбои, роль без ключей"
+"${ROOT_DIR}/scripts/test-backup.sh"
+
+echo ""
 echo "→ Проверяю, куда ports-web направляет адреса"
 "${ROOT_DIR}/scripts/test-ports-web.sh"
 

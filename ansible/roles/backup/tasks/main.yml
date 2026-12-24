@@ -1,0 +1,137 @@
+---
+# Ночная копия данных машины. Расписание включается, только когда на машине
+# заполнен файл с ключами: его пишет владелец командой
+# `sudo vps-dev-backup setup`, и она же включает расписание сама.
+
+- name: Программа restic
+  tags: [backup_restic]
+  block:
+    - name: Есть ли нужная версия restic
+      ansible.builtin.stat:
+        path: "{{ backup_restic_path }}"
+      register: backup_restic_file
+
+    - name: Каталог программ vps-dev
+      ansible.builtin.file:
+        path: "{{ backup_restic_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Скачать restic
+      ansible.builtin.get_url:
+        url: >-
+          https://github.com/restic/restic/releases/download/v{{ backup_restic_version
+          }}/restic_{{ backup_restic_version }}_linux_{{ backup_restic_arch }}.bz2
+        dest: "{{ backup_restic_path }}.bz2"
+        checksum: "sha256:{{ backup_restic_sha256[backup_restic_arch] }}"
+        owner: root
+        group: root
+        mode: '0644'
+      # В сухом прогоне каталога для загрузки ещё нет.
+      when: not backup_restic_file.stat.exists and not ansible_check_mode
+
+    - name: Распаковать restic
+      # bzip2 на чистой Ubuntu нет, Python есть всегда. Готовый файл
+      # переименовываем: оборванная распаковка не сойдёт за программу.
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import bz2, os, shutil, sys
+            path = sys.argv[1]
+            with bz2.open(path + ".bz2") as src, open(path + ".new", "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(path + ".new", 0o755)
+            os.rename(path + ".new", path)
+            os.unlink(path + ".bz2")
+          - "{{ backup_restic_path }}"
+        creates: "{{ backup_restic_path }}"
+
+- name: Каталоги настроек и состояния
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - "{{ backup_env_file | dirname }}"
+    - "{{ backup_state_dir }}"
+
+- name: Скрипт копии
+  ansible.builtin.copy:
+    src: vps-dev-backup
+    dest: /usr/local/bin/vps-dev-backup
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Что копировать
+  ansible.builtin.template:
+    src: backup.json.j2
+    dest: /etc/vps-dev/backup.json
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Адрес уведомлений
+  # Только для root: в адресе тема ntfy, а она по сути пароль.
+  ansible.builtin.template:
+    src: backup-notify.env.j2
+    dest: "{{ backup_notify_file }}"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+
+- name: Служба и таймер
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - vps-dev-backup.service
+    - vps-dev-backup.timer
+  register: backup_units
+
+- name: Перечитать systemd, если юнит изменился  # noqa: no-handler
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: backup_units is changed and not ansible_check_mode
+
+- name: Заполнены ли ключи хранилища и не идёт ли восстановление
+  ansible.builtin.command: /usr/local/bin/vps-dev-backup configured
+  register: backup_configured
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Сказать, что копии ещё нет
+  ansible.builtin.debug:
+    msg:
+      - "Ключи хранилища не заданы или машину восстанавливают — расписание копии не включаю."
+      - "Новая копия: sudo vps-dev-backup setup. Восстановление закончено: sudo vps-dev-backup enable (README, «Резервная копия»)."
+  when: backup_configured.rc != 0
+
+- name: Включить расписание
+  when: backup_configured.rc == 0 and not ansible_check_mode
+  block:
+    - name: Отметка для heartbeat, что копию надо ждать
+      ansible.builtin.copy:
+        dest: "{{ backup_state_dir }}/enabled"
+        content: ""
+        owner: root
+        group: root
+        mode: '0644'
+        force: false
+
+    - name: Таймер включён
+      ansible.builtin.systemd:
+        name: vps-dev-backup.timer
+        enabled: true
+        state: started

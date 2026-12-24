@@ -1,0 +1,160 @@
+---
+# Ночная зашифрованная копия машины в Cloudflare R2. Что и как копируется —
+# в начале самого скрипта (files/vps-dev-backup). Ключей в репозитории нет:
+# их записывает на машине `sudo vps-dev-backup setup`.
+
+# Программа из выпуска restic, а не из Ubuntu (там 0.16) и не из контейнера:
+# nice и ionice службы на контейнер не действуют, а копия не должна зависеть
+# от Docker. Суммы — из SHA256SUMS выпуска.
+backup_restic_version: "0.19.1"
+backup_restic_sha256:
+  amd64: f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
+  arm64: a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465
+backup_restic_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+backup_restic_path: "/usr/local/lib/vps-dev/restic-{{ backup_restic_version }}"
+
+# Так же называется bucket в Cloudflare. Одна машина — один bucket и ключ.
+backup_bucket: "{{ inventory_hostname }}-backup"
+# {account} подставляет setup.
+backup_repository: "s3:https://{account}.r2.cloudflarestorage.com/{bucket}"
+
+backup_state_dir: /var/lib/vps-dev/backup
+backup_env_file: /etc/vps-dev/backup.env
+backup_notify_file: /etc/vps-dev/backup-notify.env
+
+# UTC. До ночных заданий проектов (обычно с трёх) и до уборки Docker в шесть.
+backup_oncalendar: "*-*-* 01:15:00 UTC"
+backup_timeout: "4h"
+
+backup_keep:
+  daily: 7
+  weekly: 4
+  monthly: 6
+# Снимок ночи со сбоем: в сроки выше не входит, хороших не вытесняет.
+backup_keep_failed_days: 7
+
+# Содержимое хранилища перечитывается по частям, по одной в неделю.
+backup_check_parts: 10
+
+# Столько должно остаться на диске сверх временных файлов.
+backup_reserve_gb: 5
+
+# «Копия слишком маленькая»: часть копии стала меньше доли от прошлой удачной
+# ночи и потеряла больше стольких мегабайт. Базы обязательных проектов
+# сравниваются каждая отдельно и только по доле.
+backup_min_size_ratio: 0.5
+backup_min_size_drop_mb: 5
+backup_min_total_mb: 10
+
+# ═══ Что копируется ════════════════════════════════════════════════════
+#
+# Каталоги целиком, а не список нужного: новое попадает в копию само, а
+# забытое в списке обнаружилось бы только при восстановлении.
+backup_home: "/home/{{ base_deploy_user }}"
+backup_roots:
+  - "{{ backup_home }}"
+  - "{{ base_projects_dir }}"
+# Каталоги томов Docker с файлами проектов — в servers.yml. Базы sqlite в них
+# копируются согласованно, как и везде.
+backup_volumes: []
+backup_extra_paths:
+  - /etc
+  - /var/spool/cron/crontabs
+  - /var/lib/vps-dev/versions.yml
+  - /var/lib/vps-dev/ports
+  - /var/lib/vps-dev/style
+  - /var/lib/vps-dev/updates
+  - "{{ bookmarks_state_dir | default('/var/lib/vps-dev/bookmarks') }}"
+# Своё у машины — в servers.yml.
+backup_extra_paths_host: []
+
+# Образцы — как у restic: «/a/b» от корня, «a/b» в любом месте пути.
+backup_exclude: "{{ backup_exclude_common + backup_exclude_host }}"
+# Своё у машины — в servers.yml.
+backup_exclude_host: []
+backup_exclude_common:
+  - node_modules
+  - __pycache__
+  - .venv
+  - venv
+  - .pytest_cache
+  - .playwright-mcp
+  - "{{ backup_home }}/.cache"
+  - "{{ backup_home }}/.npm"
+  - "{{ backup_home }}/.npm-global"
+  - "{{ backup_home }}/.bun"
+  - "{{ backup_home }}/.ansible"
+  - "{{ backup_home }}/.vps-dev"
+  - "{{ backup_home }}/.local/share/claude"
+  # Paseo: модели речи скачиваются, остальное — состояние живого процесса.
+  - "{{ backup_home }}/.paseo/models"
+  - "{{ backup_home }}/.paseo/runtime"
+  - "{{ backup_home }}/.paseo/run"
+  - "{{ backup_home }}/.paseo/cache"
+  - "{{ backup_home }}/.paseo/terminal-worker"
+  - "{{ backup_home }}/.paseo/paseo.pid"
+  - "{{ backup_home }}/.paseo/*.log"
+  - "{{ backup_home }}/.claude/cache"
+  - "{{ backup_home }}/.claude/debug"
+  - "{{ backup_home }}/.claude/telemetry"
+  - "{{ backup_home }}/.claude/session-env"
+  - "{{ backup_home }}/.claude/shell-snapshots"
+  - "{{ backup_home }}/.claude/plugins/cache"
+  - "{{ backup_home }}/.claude/plugins/marketplaces"
+  - "{{ backup_home }}/.claude/plugins/plugin-directory-cache*"
+  - "{{ backup_home }}/.codex/cache"
+  - "{{ backup_home }}/.codex/packages"
+  - "{{ backup_home }}/.codex/log"
+  - "{{ backup_home }}/.codex/logs_*.sqlite*"
+  - "{{ backup_home }}/.codex/models_cache.json"
+  - "{{ backup_home }}/.codex/plugins/cache"
+  - "{{ backup_home }}/.codex/shell_snapshots"
+  - "{{ backup_home }}/.codex/tmp"
+  - "{{ backup_home }}/.codex/.tmp"
+  - "{{ backup_home }}/.kimi-code/bin"
+  - "{{ backup_home }}/.kimi-code/cache"
+  - "{{ backup_home }}/.kimi-code/logs"
+  - "{{ backup_home }}/.kimi-code/updates"
+  - "{{ backup_home }}/.local/share/opencode/log"
+
+# Внутри репозиториев. Первый список не попадает в «незакоммиченное», второй —
+# в файлы, которые git игнорирует: это сборки, кэши и вывод тестов.
+backup_exclude_in_repos: [node_modules, vendor, .venv, venv, __pycache__]
+backup_exclude_ignored:
+  - .cache
+  - .next
+  - .astro
+  - .nuxt
+  - .output
+  - .turbo
+  - .phpunit.cache
+  - .vitest
+  - .ansible
+  - .facts
+  - build
+  - dist
+  - coverage
+  - test-results
+  - playwright-report
+  - bootstrap/cache
+  - storage/framework
+  - storage/logs
+  - storage/ci-why
+  - public/build
+  - public/js
+  - public/css
+  - public/fonts
+  - "*.log"
+# Файлы вне git крупнее не копируются; какие именно — в журнале с размером.
+backup_ignored_max_mb: 500
+
+# Каждая база Postgres: запущенная — дампом, остановленная — томом. Кроме этих
+# проектов (маски имён Compose и томов, «!маска» — всё-таки копировать) и баз
+# (выражение, только для дампов). Новый проект попадает в копию сам. Прочие
+# тома не копируются. Всё пропущенное — строкой в журнале.
+backup_postgres_exclude_projects: []
+backup_postgres_exclude_databases: "(^|_)test(_|$)"
+# Без баз этих проектов копия неудачная; размер каждой сверяется отдельно.
+backup_postgres_required_projects: []
+# Стенд могли пересоздавать в эту минуту: через столько секунд ищем ещё раз.
+backup_postgres_retry_seconds: 60

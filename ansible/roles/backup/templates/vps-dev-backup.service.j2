@@ -1,0 +1,19 @@
+# Управляется Ansible: roles/backup/templates/vps-dev-backup.service.j2
+[Unit]
+Description=Зашифрованная копия данных машины в хранилище restic
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root: читает чужие тома и /etc. git и sqlite скрипт запускает от имени
+# владельца файлов.
+User=root
+# Агенты работают и ночью: процессор и диск копия берёт только свободные.
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+TimeoutStartSec={{ backup_timeout }}
+ExecStart=/usr/local/bin/vps-dev-backup run
+# Убитый процесс сам не сообщит и за собой не уберёт.
+ExecStopPost=/usr/local/bin/vps-dev-backup after-service
