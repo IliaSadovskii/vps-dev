@@ -742,9 +742,9 @@ def setup(config, existing):
     backup = Backup(config)
     backup.state.mkdir(parents=True, exist_ok=True)
     backup.env = env
-    print("→ Проверяю доступ к хранилищу")
+    print("→ Проверяю доступ к хранилищу, до минуты", flush=True)
     try:
-        code = backup.restic("cat", "config", capture_output=True, timeout=120).returncode
+        code = backup.restic("cat", "config", capture_output=True, timeout=45).returncode
     except subprocess.TimeoutExpired:
         code = 1
     if code == 12:
