@@ -19,6 +19,8 @@ SWITCHES = {
     "diskguard": "dockergc",
     "browser_tabs_sweep": "browser",
     "updates": "updates",
+    "agents": "agents",
+    "paseo": "paseo",
 }
 
 environment = Environment(undefined=StrictUndefined)
@@ -169,7 +171,7 @@ class MigratedRuntimeTest(unittest.TestCase):
 
     def test_only_migrated_host_preserves_conflicting_roles_and_root_lock(self):
         everything = dict.fromkeys(SWITCHES, True)
-        for name in ("dockerd", "dbclient", "agents", "paseo", "monitor", "session"):
+        for name in ("dockerd", "dbclient", "monitor", "session"):
             with self.subTest(role=name):
                 self.assertTrue(self.runs(name))
                 self.assertFalse(self.runs(name, dev_preserve_migrated_runtime=True,
