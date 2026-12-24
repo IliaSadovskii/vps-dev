@@ -556,10 +556,23 @@ class Backup:
             raise Fail("restic не сделал снимок")
         if unread:
             self.problem("чтение файлов", f"не прочитано: {unread}")
+        self.check_snapshot(summary["snapshot_id"])
         total = summary["total_bytes_processed"]
         self.sizes["files"] = total - sum(self.sizes.values())
         log(f"✔ Снимок {summary['snapshot_id'][:8]}: {total / GIB:.2f} ГБ, "
             f"новых данных {summary.get('data_added_packed', 0) / GIB:.2f} ГБ")
+
+    def check_snapshot(self, snapshot):
+        """Базы и git обязаны лежать в снимке: лишний образец в исключениях
+        выбросил бы их молча."""
+        result = self.restic("ls", "--json", "--recursive", snapshot, str(self.work),
+                             stdout=subprocess.PIPE, text=True)
+        stored = {node["path"]: node.get("size", 0) for node in map(json.loads, result.stdout.splitlines())
+                  if node.get("type") == "file"}
+        lost = [path for name in ("tree", "postgres", "git") for path in (self.work / name).rglob("*")
+                if path.is_file() and not path.is_symlink() and stored.get(str(path)) != path.stat().st_size]
+        if result.returncode or lost:
+            self.problem("снимок неполный", f"нет файлов: {len(lost)}, например {lost[:1]}")
 
     def compare_sizes(self):
         """Часть копии резко похудела — скорее всего, данные пропали. Сравниваем

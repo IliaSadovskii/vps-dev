@@ -174,6 +174,10 @@ config = json.load(open(path)); config[key] = json.loads(value); json.dump(confi
         "$tmp/config.json" "$1" "$2"
 }
 
+setting exclude "[\"$tmp/state\"]"
+broken "рабочая часть исключена" "снимок неполный"
+setting exclude '["node_modules"]'
+
 touch "$tmp/docker-broken"
 broken "дамп базы" "базы проектов"
 rm "$tmp/docker-broken"
