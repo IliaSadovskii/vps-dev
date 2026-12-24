@@ -29,7 +29,8 @@
         owner: root
         group: root
         mode: '0644'
-      when: not backup_restic_file.stat.exists
+      # В сухом прогоне каталога для загрузки ещё нет.
+      when: not backup_restic_file.stat.exists and not ansible_check_mode
 
     - name: Распаковать restic
       # bzip2 на чистой Ubuntu нет, Python есть всегда. Готовый файл
