@@ -65,6 +65,8 @@ backup_extra_paths:
   - /var/lib/vps-dev/style
   - /var/lib/vps-dev/updates
   - "{{ bookmarks_state_dir | default('/var/lib/vps-dev/bookmarks') }}"
+# Своё у машины — в servers.yml.
+backup_extra_paths_host: []
 
 # Образцы — как у restic: «/a/b» от корня, «a/b» в любом месте пути.
 backup_exclude: "{{ backup_exclude_common + backup_exclude_host }}"
@@ -147,9 +149,9 @@ backup_exclude_ignored:
 backup_ignored_max_mb: 500
 
 # Каждая база Postgres: запущенная — дампом, остановленная — томом. Кроме этих
-# проектов (маски имён Compose и томов) и баз (выражение, только для дампов).
-# Новый проект попадает в копию сам. Прочие тома не копируются, их список —
-# в журнале.
+# проектов (маски имён Compose и томов, «!маска» — всё-таки копировать) и баз
+# (выражение, только для дампов). Новый проект попадает в копию сам. Прочие
+# тома не копируются. Всё пропущенное — строкой в журнале.
 backup_postgres_exclude_projects: []
 backup_postgres_exclude_databases: "(^|_)test(_|$)"
 # Без баз этих проектов копия неудачная; размер каждой сверяется отдельно.

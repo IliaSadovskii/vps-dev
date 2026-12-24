@@ -51,14 +51,21 @@ all:
             - /var/lib/docker/volumes/restway-menu_storage/_data
             - /var/lib/docker/volumes/restway_storage/_data
             - /var/lib/docker/volumes/restway-server_storage/_data
+            # Стенд, восстановленный вручную 16.12: файлы. База — ниже.
+            - /var/lib/docker/volumes/listate-dezhurnyy_restored-20261216-garage-data/_data
+            - /var/lib/docker/volumes/listate-dezhurnyy_restored-20261216-garage-meta/_data
+          backup_extra_paths_host:
+            # Настройка бэкапа контура Listate и инструкция по его хранилищу.
+            - /usr/local/lib/listate-contour-storage
           backup_postgres_required_projects: [restway-menu, restway]
-          # Контур Listate копирует себя сам, в свой bucket.
+          # Контур Listate копирует себя сам, в свой bucket: docs/restore-dev-fsn1-3.md.
           # Базы погашенных проверочных стендов и замеров создаются заново.
           backup_postgres_exclude_projects:
             - listate-contour*
             - listate-platform*
             - listate-ci*
-            - listate-dezhurnyy*
+            - listate-dezhurnyy
+            - "!listate-dezhurnyy_restored-*"
             - listate-podskazka*
             - zamer-*
           # Базы замеров и прогонов импорта создаются заново.

@@ -8,7 +8,7 @@
   vps-dev-backup show-password     один раз показать пароль restic
   vps-dev-backup run               сделать копию сейчас
   vps-dev-backup plan              что вошло бы в копию, ничего не делая
-  vps-dev-backup restore ПУТЬ [--to КАТАЛОГ] [--snapshot ID]
+  vps-dev-backup restore ПУТЬ… [--to КАТАЛОГ] [--snapshot ID]
   vps-dev-backup accept            копия похудела законно: принять новые размеры
   vps-dev-backup restic …          restic с адресом и ключами этой машины
 
@@ -186,7 +186,8 @@ class Backup:
         self.sqlite = set()
         self.copied = set()     # базы sqlite, у которых есть согласованная копия
         self.live = set()       # что restic читает с места, хотя оно внутри репозитория или вне корней
-        self.volumes = {}       # том остановленной базы → каталог
+        self.volumes = {}       # том остановленной базы → каталог и отметка её запуска
+        self.said = set()
 
     def problem(self, step, detail):
         self.problems[step] = self.problems.get(step, 0) + 1
@@ -195,6 +196,11 @@ class Backup:
     def warning(self, step, detail):
         self.warnings[step] = self.warnings.get(step, 0) + 1
         log(f"⚠ {step}: {detail}")
+
+    def say(self, text):
+        if text not in self.said:
+            self.said.add(text)
+            log(text)
 
     def failed(self, step, path, error):
         """Исчезнувшее во время копии — не сбой: агенты работают и ночью."""
@@ -531,7 +537,11 @@ class Backup:
             "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container)
 
     def excluded_project(self, *names):
-        return any(fnmatch.fnmatchcase(name, mask) for name in names for mask in self.c["postgres_exclude_projects"])
+        """«!маска» — исключение из исключений."""
+        masks = self.c["postgres_exclude_projects"]
+        def hit(chosen):
+            return any(fnmatch.fnmatchcase(name, mask) for name in names for mask in chosen)
+        return hit([mask for mask in masks if mask[0] != "!"]) and not hit([mask[1:] for mask in masks if mask[0] == "!"])
 
     def databases(self):
         """Запущенные базы: проект, его служба, контейнер, пользователь, {база: размер}."""
@@ -540,10 +550,11 @@ class Backup:
         for line in listed.decode().splitlines():
             container, image, name, project, service = line.split("\t")
             label = f"{project}-{service}" if project else name
-            if self.excluded_project(project or name):
-                continue
             try:
                 if not self.is_postgres(container, image):
+                    continue
+                if self.excluded_project(project or name):
+                    self.say(f"· не копирую базу, исключена настройкой: {label}")
                     continue
                 user = self.docker("exec", container, "sh", "-c", 'printf %s "${POSTGRES_USER:-postgres}"').decode()
                 rows = self.docker("exec", container, "psql", "-U", user, "-d", "postgres", "-XAtq", "-F", "\t", "-c",
@@ -553,8 +564,11 @@ class Backup:
                 if self.running(container):
                     self.problem("базы проектов", f"{label}: {reason(error)}")
                 continue
-            sizes = {db: int(size) for db, size in (row.split("\t") for row in rows)
-                     if not re.search(self.c["postgres_exclude_databases"], db)}
+            sizes = {db: int(size) for db, size in (row.split("\t") for row in rows)}
+            skipped = [db for db in sizes if re.search(self.c["postgres_exclude_databases"], db)]
+            if skipped:
+                self.say(f"· не копирую базы {label}, исключены настройкой: {', '.join(skipped)}")
+            sizes = {db: size for db, size in sizes.items() if db not in skipped}
             yield project or name, label, container, user, sizes
 
     def running(self, container):
@@ -567,57 +581,81 @@ class Backup:
         """Запущенная база — дампом, остановленная — томом: без процесса он не
         меняется, и Postgres поднимется с него, как после перезагрузки."""
         try:
-            done, projects = set(), set()
-            for _ in range(2):
+            done, projects = {}, set()  # done: служба → её контейнер
+            for attempt in range(2):
                 gone = False
-                for project, label, *rest in self.databases():
-                    if label in done:
+                for project, label, container, *rest in self.databases():
+                    if done.get(label) == container:
                         continue
-                    if self.dump_postgres(project, label, *rest):
-                        done.add(label)
+                    if self.dump_postgres(project, label, container, *rest):
+                        done[label] = container
                         projects.add(project)
                     else:
                         gone = True
-                if not gone:
+                stopped, missed = self.stopped_postgres(set(done.values()))
+                projects |= stopped
+                if not (gone or missed):
                     break
-                # Стенд пересоздают прямо сейчас: дадим ему подняться.
-                time.sleep(self.c["postgres_retry_seconds"])
-            projects |= self.stopped_postgres()
+                if not attempt:
+                    # Стенд поднимают или пересоздают прямо сейчас.
+                    time.sleep(self.c["postgres_retry_seconds"])
+            for name in missed:
+                self.problem("базы проектов", f"{name}: база запущена, а дамп не снят")
             for project in self.c["postgres_required_projects"]:
                 if project not in projects:
                     self.problem("базы проектов", f"{project}: нет ни запущенной базы, ни её тома")
         except (subprocess.CalledProcessError, FileNotFoundError) as error:
             self.problem("базы проектов", f"docker не ответил: {reason(error)}")
 
-    def volume_used(self, name):
-        return bool(self.docker("ps", "-q", "--filter", f"volume={name}").strip())
+    def volume_users(self, name):
+        return set(self.docker("ps", "-q", "--filter", f"volume={name}").decode().split())
 
-    def stopped_postgres(self):
-        projects = set()
+    def started(self, path):
+        """Отметка последнего запуска базы. Postgres переписывает pg_control при каждом
+        старте и остановке — видно и контейнер, которого уже нет."""
+        for deep in ("", "*/", "*/*/"):
+            for file in pathlib.Path(path).glob(f"{deep}global/pg_control"):
+                return file.stat().st_mtime_ns
+        return None
+
+    def stopped_postgres(self, dumped):
+        """Тома остановленных баз — в копию. Вернуть их проекты и тома запущенных
+        баз, с которых дампа нет: поднялись после того, как мы смотрели список."""
+        projects, missed, excluded, small = set(), [], [], []
         listed = self.docker("volume", "ls", "--format",
                              '{{.Name}}\t{{.Mountpoint}}\t{{.Label "com.docker.compose.project"}}')
         for line in listed.decode().splitlines():
             name, path, project = line.split("\t")
             project = project or name
-            if self.excluded_project(project, name) or inside(path, self.roots.values()):
+            if name in self.volumes or inside(path, self.roots.values()):
                 continue
-            postgres = any(next(pathlib.Path(path).glob(f"{deep}PG_VERSION"), None) for deep in ("", "*/", "*/*/"))
-            if postgres and self.volume_used(name):
-                continue  # снята дампом, а не снята — об этом уже сказано
-            sizes = dict(file_sizes(path))
-            if not postgres:
-                if sum(sizes.values()) >> 20:
-                    log(f"· не копирую том Docker, {sum(sizes.values()) >> 20} МБ: {name}")
+            if self.excluded_project(project, name):
+                excluded.append(name)
+                continue
+            size = sum(size for _, size in file_sizes(path))
+            if not any(next(pathlib.Path(path).glob(f"{deep}PG_VERSION"), None) for deep in ("", "*/", "*/*/")):
+                if size >> 20:
+                    self.say(f"· не копирую том Docker, {size >> 20} МБ: {name}")
+                else:
+                    small.append(name)
+                continue
+            started = self.started(path)
+            if users := self.volume_users(name):
+                if not users & dumped:
+                    missed.append(name)
                 continue
             log(f"· {project}: база остановлена, копирую том {name}")
             projects.add(project)
-            self.volumes[name] = path
+            self.volumes[name] = (path, started)
             self.live.add(path)
             if project in self.c["postgres_required_projects"]:
                 # Журнал WAL то растёт, то обрезается: сравнивать можно только сами таблицы.
-                tables = sum(size for file, size in sizes.items() if "/base/" in file)
-                self.sizes[f"db:{project}:volume:{name}"] = tables or sum(sizes.values())
-        return projects
+                tables = sum(size for file, size in file_sizes(path) if "/base/" in file)
+                self.sizes[f"db:{project}:volume:{name}"] = tables or size
+        for text, names in (("исключены настройкой", excluded), ("меньше 1 МБ", small)):
+            if names:
+                self.say(f"· не копирую тома Docker, {text}: {', '.join(names)}")
+        return projects, missed
 
     def dump_postgres(self, project, label, container, user, databases):
         place = self.work / "postgres" / label
@@ -771,8 +809,8 @@ class Backup:
         lost += [path for path in self.live if path not in stored and os.path.lexists(path)]
         if result.returncode or lost:
             self.problem("снимок неполный", f"нет файлов: {len(lost)}, например {lost[:1]}")
-        for name in self.volumes:
-            if self.volume_used(name):
+        for name, (path, started) in self.volumes.items():
+            if self.volume_users(name) or self.started(path) != started:
                 self.problem("базы проектов", f"{name}: базу подняли, пока копировался её том")
 
     def compare_sizes(self):
@@ -1000,7 +1038,9 @@ def setup(config, existing):
     pending.unlink(missing_ok=True)
     print("✔ Доступ есть, ключи записаны")
     if existing:
-        # Копия пустой новой машины стала бы последней и мешала бы восстановлению.
+        # Копия пустой новой машины стала бы последней и мешала бы восстановлению:
+        # с этой отметкой и apply расписание не включает.
+        (backup.state / "restoring").touch()
         print("Восстанови данные (README, «Восстановить»), затем включи расписание:\n"
               "  sudo vps-dev-backup enable")
         return 0
@@ -1013,6 +1053,7 @@ def setup(config, existing):
 def enable(config):
     if missing_keys(read_env(config["env_file"])):
         raise SystemExit("✖ Сначала ключи: sudo vps-dev-backup setup")
+    pathlib.Path(config["state_dir"], "restoring").unlink(missing_ok=True)
     pathlib.Path(config["state_dir"], "enabled").touch()
     subprocess.run(["systemctl", "enable", "--now", "vps-dev-backup.timer"], check=True)
     subprocess.run(["systemctl", "start", "--no-block", "vps-dev-backup.service"], check=True)
@@ -1038,7 +1079,7 @@ def show_password(config):
     return 0
 
 
-def restore(config, path, target, snapshot):
+def restore(config, paths, target, snapshot):
     """Только в отдельный каталог: поверх живых данных не пишем никогда."""
     backup = Backup(config)
     if missing_keys(backup.env):
@@ -1048,11 +1089,10 @@ def restore(config, path, target, snapshot):
         raise SystemExit(f"✖ {target} не пуст")
     target.mkdir(parents=True, exist_ok=True)
     target.chmod(0o700)
-    if path in ("postgres", "git"):
-        steps = [(f"{snapshot}:{backup.work}/{path}", [])]
+    if paths in (["postgres"], ["git"]):
+        steps = [(f"{snapshot}:{backup.work}/{paths[0]}", [])]
     else:
-        path = os.path.normpath(os.path.join("/", path))
-        include = ["--include", escape(path)]
+        include = [f"--include={escape(os.path.normpath(os.path.join('/', path)))}" for path in paths]
         # Второй проход кладёт поверх согласованные копии баз и файлы вне git.
         steps = [(snapshot, include), (f"{snapshot}:{backup.work}/tree", include)]
     if snapshot == "latest":
@@ -1100,7 +1140,7 @@ def main():
     child.add_argument("source")
     child.add_argument("target")
     back = commands.add_parser("restore")
-    back.add_argument("path")
+    back.add_argument("paths", nargs="+")
     back.add_argument("--to")
     back.add_argument("--snapshot", default="latest")
     args = parser.parse_args()
@@ -1115,7 +1155,8 @@ def main():
         case "plan":
             return plan(config)
         case "configured":
-            return 1 if missing_keys(read_env(config["env_file"])) else 0
+            restoring = pathlib.Path(config["state_dir"], "restoring").exists()
+            return 1 if restoring or missing_keys(read_env(config["env_file"])) else 0
         case "after-service":
             return after_service(config)
         case "setup":
@@ -1129,7 +1170,7 @@ def main():
         case "show-password":
             return show_password(config)
         case "restore":
-            return restore(config, args.path, args.to, args.snapshot)
+            return restore(config, args.paths, args.to, args.snapshot)
         case "restic":
             return Backup(config).restic(*args.args).returncode
 

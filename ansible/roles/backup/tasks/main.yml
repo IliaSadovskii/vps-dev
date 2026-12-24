@@ -103,7 +103,7 @@
     daemon_reload: true
   when: backup_units is changed and not ansible_check_mode
 
-- name: Заполнены ли ключи хранилища
+- name: Заполнены ли ключи хранилища и не идёт ли восстановление
   ansible.builtin.command: /usr/local/bin/vps-dev-backup configured
   register: backup_configured
   changed_when: false
@@ -113,8 +113,8 @@
 - name: Сказать, что копии ещё нет
   ansible.builtin.debug:
     msg:
-      - "Ключи хранилища не заданы — расписание копии не включаю."
-      - "Зайди на машину и выполни: sudo vps-dev-backup setup (README, «Резервная копия»)."
+      - "Ключи хранилища не заданы или машину восстанавливают — расписание копии не включаю."
+      - "Новая копия: sudo vps-dev-backup setup. Восстановление закончено: sudo vps-dev-backup enable (README, «Резервная копия»)."
   when: backup_configured.rc != 0
 
 - name: Включить расписание

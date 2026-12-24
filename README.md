@@ -763,7 +763,10 @@ sudo vps-dev-backup restore /home/dev/.claude/settings.json
 
 **Paseo целиком.** Остановка Paseo обрывает всех агентов: выполняй по SSH, а не
 из чата. `~/.paseo` может быть точкой монтирования, поэтому меняй содержимое,
-а не сам каталог.
+а не сам каталог. Служба обычно называется `paseo`; проверь
+`systemctl list-units '*paseo*'` и подставь имя той, что запущена. Журналы
+`-wal` и `-shm` от прежней базы удаляй обязательно: с ними восстановленная
+база испортится.
 
 ```bash
 sudo vps-dev-backup restore /home/dev/.paseo --to /var/tmp/paseo-back
@@ -791,7 +794,7 @@ sudo cat pg-back/ПРОЕКТ-db/БАЗА.dump | docker exec -i КОНТЕЙНЕ
 
 **Том Docker**: фото проекта или база, остановленная в ночь копии (дампа у неё
 нет). Образ Postgres нужен той же старшей версии. Подними проект один раз,
-чтобы Docker создал том, и останови его.
+чтобы Docker создал том, и останови его (`docker compose stop`).
 
 ```bash
 sudo vps-dev-backup restore /var/lib/docker/volumes/ТОМ/_data --to /var/tmp/volume-back
@@ -799,49 +802,140 @@ sudo rsync -a --delete /var/tmp/volume-back/var/lib/docker/volumes/ТОМ/_data/
   /var/lib/docker/volumes/ТОМ/_data/
 ```
 
-**Репозиторий**: клонируй и добавь из копии то, чего нет на сервере git. Адрес и
-прежний путь каждого — в его каталоге.
+**Репозиторий**: клонируй и добавь из копии то, чего нет на сервере git. Сначала
+список: каталог в копии, прежний путь, адрес.
 
 ```bash
 sudo vps-dev-backup restore git --to /var/tmp/git-back && sudo chown -R dev: /var/tmp/git-back
 cd /var/tmp/git-back && for d in */; do
   echo "$d $(jq -r .repository "$d/info.json") $(git config -f "$d/config" remote.origin.url || echo 'сервера нет')"
 done
-git clone АДРЕС /projects/ИМЯ && cd /projects/ИМЯ
-git fetch /var/tmp/git-back/ИМЯ_В_КОПИИ/repo.bundle 'refs/*:refs/backup/*'
-git for-each-ref refs/backup    # heads — ветки, stashes, worktrees/*/changes — незакоммиченное
-git restore --source refs/backup/worktrees/НОМЕР-ИМЯ/changes -- .     # вернуть правки в рабочую копию
 ```
 
-- Сервера нет — вместо `clone` сделай `git init`: в bundle вся история.
+Для каждого, `В_КОПИИ` — имя каталога из списка. «already exists» у веток — не ошибка.
+
+```bash
+git clone АДРЕС /projects/ИМЯ && cd /projects/ИМЯ
+git fetch /var/tmp/git-back/В_КОПИИ/repo.bundle 'refs/*:refs/backup/*'
+git for-each-ref --format='%(refname:lstrip=3)' refs/backup/heads |
+  while read -r b; do git branch "$b" "refs/backup/heads/$b"; done              # ветки
+git for-each-ref --sort=-refname --format='%(refname)' refs/backup/stashes |
+  while read -r s; do git stash store -m "${s##*/}" "$(git rev-parse "$s")"; done   # stash
+jq .worktrees /var/tmp/git-back/В_КОПИИ/info.json                               # рабочие копии: метка и путь
+git for-each-ref refs/backup/worktrees                                          # changes — незакоммиченные правки
+```
+
+Рабочую копию из этого списка, кроме самого репозитория, создай заново. Потом в
+каждой верни незакоммиченное, если для её метки есть `changes`:
+
+```bash
+git worktree add --detach ПУТЬ "$(jq -r '.refs["refs/worktrees/МЕТКА/head"]' /var/tmp/git-back/В_КОПИИ/info.json)"
+cd ПУТЬ && git restore --source refs/backup/worktrees/МЕТКА/changes -- .
+```
+
+- Сервера нет — вместо `git clone` выполни `git init /projects/ИМЯ`: в bundle вся
+  история. После веток — `git switch ВЕТКА`.
 - `repo.bundle` нет — не было ничего сверх основной ветки. Ветки, целиком вошедшие
   в неё, в bundle тоже не попадают; их имена и коммиты — в `info.json`.
 - Каталога репозитория в копии `git` нет — git его не прочитал, и он скопирован
   файлами: `sudo vps-dev-backup restore /projects/ИМЯ`.
 
-**Новая машина:**
+#### Новая машина
 
-1. Заведи её по разделу «Установка» под прежним именем: по нему ищутся копии и
-   bucket. `apply` ставит и restic нужной версии. Без `apply` копию откроет
-   restic 0.19 или новее со [страницы выпусков](https://github.com/restic/restic/releases).
-2. `sudo vps-dev-backup setup --existing` — те же три значения и пароль restic
-   из менеджера паролей. Ключ потерян — создай новый на тот же bucket.
-   Расписание пока не включается. До шага 7 не запускай `apply`: он включит его
-   сам, и последней копией станет полупустая машина (прежние останутся, их
-   выбирает `--snapshot ID`).
-3. Домашний каталог: останови Paseo (`sudo systemctl stop paseo`), затем
-   `sudo vps-dev-backup restore /home/dev --to /var/tmp/home-back` и
-   `sudo rsync -a /var/tmp/home-back/home/dev/ /home/dev/`. Запусти Paseo.
-4. Репозитории: клонируй каждый по прежнему пути, как выше.
-5. Файлы проектов вне git, `.env` в том числе, — после клонирования, поверх:
-   `sudo vps-dev-backup restore /projects --to /var/tmp/projects-back` и
-   `sudo rsync -a /var/tmp/projects-back/projects/ /projects/`.
-6. Системное: `restore /etc` и `restore /var/lib/vps-dev`. Не накатывай целиком,
-   бери нужное: `/etc/vps-dev`, свои службы, `ports/`, `versions.yml`. Crontab:
-   `restore /var/spool/cron/crontabs`, затем
-   `sudo cat …/crontabs/dev | crontab -`.
-   Проекты: подними, верни тома с фото и базы, как выше, и проверь.
-7. `sudo vps-dev-backup enable` — включить расписание.
+Понадобятся доступ к GitHub, Tailscale и Cloudflare и пароль restic из менеджера
+паролей. Свободного места на диске нужно втрое больше размера копии. Сначала прочитай всё до
+конца: порядок шагов важен. У машины может быть своя инструкция с дополнениями —
+для `dev-fsn1-3` это [docs/restore-dev-fsn1-3.md](docs/restore-dev-fsn1-3.md).
+
+1. **Реестр.** В блоке машины в `servers.yml` оставь прежнее имя — по нему ищутся
+   bucket и копии — и все `backup_*`. Впиши новый `dev_public_address`, удали
+   `dev_host_fingerprint` и, если есть, `dev_preserve_migrated_runtime`,
+   `dev_migrated_services` и `dev_migrated_volume` со всем вложенным: они
+   описывают старую машину, и `apply` с ними не пойдёт. Сохрани в `main`.
+2. **Tailscale.** В [списке машин](https://login.tailscale.com/admin/machines)
+   удали старую. Иначе новая получит имя с `-1`, а выкатка пойдёт на старую.
+3. **Машина.** Создай её под прежним именем (раздел «Установка», шаг 3; секреты
+   форка остались) и сделай первый `apply` с ✓ «Первое подключение», затем впиши
+   отпечаток и повтори `apply` без галочки (шаг 6). Он ставит и restic той же версии.
+   Без машины копию откроет restic 0.19 или новее со
+   [страницы выпусков](https://github.com/restic/restic/releases).
+4. **Доступ к копии.** Дальше всё — по SSH под `dev`, не из чата Paseo и не из
+   терминала в браузере: их службы придётся останавливать. Те же три значения
+   Cloudflare и пароль restic; ключ потерян — создай новый на тот же bucket.
+
+   ```bash
+   sudo vps-dev-backup setup --existing
+   sudo vps-dev-backup restic snapshots      # копии на месте
+   ```
+
+   Расписание не включится, пока не дойдёшь до последнего шага, даже если
+   запустить `apply`.
+5. **Настройки служб**: выбранные версии, порты проектов, закладки. Очередь
+   обновлений не возвращаем: старое задание запустилось бы.
+
+   ```bash
+   sudo vps-dev-backup restore /var/lib/vps-dev/{versions.yml,ports,style,updates,bookmarks} --to /var/tmp/state-back
+   sudo rsync -a --exclude=/updates/queue /var/tmp/state-back/var/lib/vps-dev/ /var/lib/vps-dev/
+   ```
+
+6. **Домашний каталог.** Команда с `find` удаляет журналы баз, оставшиеся от
+   установки: с ними восстановленные базы испортятся. Ключи входа по SSH остаются
+   новые. Упала одна из команд — дальше не иди.
+
+   ```bash
+   sudo vps-dev-backup restore /home/dev --to /var/tmp/home-back
+   sudo systemctl stop paseo dinotty vps-dev-code
+   sudo find /var/tmp/home-back/home/dev -type f \
+     -printf '/home/dev/%P-wal\0/home/dev/%P-shm\0/home/dev/%P-journal\0' | sudo xargs -0 rm -f --
+   sudo rsync -a --exclude=/.ssh/authorized_keys /var/tmp/home-back/home/dev/ /home/dev/
+   sudo systemctl start paseo dinotty vps-dev-code
+   ```
+
+   Выйди и войди снова. Проверь входы: `gh auth status`, `claude auth status`,
+   `codex login status`; просроченный повтори.
+7. **Репозитории** — каждый по прежнему пути, со всеми рабочими копиями, как выше.
+   Раньше файлов из следующего шага: `git clone` и `git worktree add` не станут
+   писать в непустой каталог.
+8. **Файлы проектов вне git**, `.env` в том числе:
+
+   ```bash
+   sudo vps-dev-backup restore /projects --to /var/tmp/projects-back
+   sudo rsync -a /var/tmp/projects-back/projects/ /projects/
+   ```
+
+9. **Системное.** Свои службы и настройки, которых нет в ролях, выбери сам: целиком
+   `/etc` не накатывай — там диски и ключи старой машины. Список того, чего нет на новой:
+
+   ```bash
+   sudo vps-dev-backup restore /etc --to /var/tmp/etc-back
+   sudo diff -rq /var/tmp/etc-back/etc /etc 2>/dev/null | grep 'Only in /var/tmp'
+   ```
+
+10. **Crontab.** Просмотри и убери лишнее, потом поставь:
+
+    ```bash
+    sudo vps-dev-backup restore /var/spool/cron/crontabs --to /var/tmp/cron-back
+    sudo cat /var/tmp/cron-back/var/spool/cron/crontabs/dev | tee ~/crontab-back
+    crontab ~/crontab-back
+    ```
+
+11. **Проекты.** Подними каждый, верни его тома с фото и базы, как выше, и открой.
+    Какие базы лежат дампом, а какие томом: `sudo vps-dev-backup restore postgres
+    --to /var/tmp/pg-back`; чего там нет — в томах из `sudo vps-dev-backup restic ls
+    latest /var/lib/docker/volumes`.
+12. **Проекты со своим бэкапом** восстанови по их инструкциям: их данных в этой
+    копии нет.
+13. **Включить копию.** Сначала ещё раз `apply` — он вернёт на место то, что
+    выкатка ведёт в домашнем каталоге. Потом:
+
+    ```bash
+    sudo vps-dev-backup enable
+    sudo rm -rf /var/tmp/{state,home,git,projects,etc,cron,pg,volume}-back    # расшифрованные данные
+    ```
+
+На настоящей новой машине порядок целиком не проверялся. Команды шагов 4–10
+пройдены на пробных данных в чистом контейнере Ubuntu 24.04; `apply`, Tailscale,
+R2 и запуск проектов — нет.
 
 ## Как устроено
 
