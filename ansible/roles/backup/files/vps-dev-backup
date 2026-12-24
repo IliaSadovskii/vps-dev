@@ -551,9 +551,14 @@ class Backup:
     def collect(self):
         """Что копировать. Ничего не пишет."""
         for top in self.c["roots"]:
-            info = os.stat(top)
+            try:
+                info = os.stat(top)
+            except FileNotFoundError:
+                # Проект переименовали или убрали: остальное копируем, но говорим.
+                self.problem("каталог из настроек не найден", top)
+                continue
             self.seen_roots[(info.st_dev, info.st_ino)] = top
-        for top in self.c["roots"]:
+        for top in self.seen_roots.copy().values():
             self.walk(top)
         return self.postgres()
 
@@ -603,7 +608,7 @@ class Backup:
         patterns = self.state / "work" / "exclude"
         own = [str(self.state / "cache"), str(patterns)]
         patterns.write_text("\n".join([*self.c["exclude"], *map(escape, [*self.skip, *own])]) + "\n", encoding="utf-8")
-        paths = [*self.c["roots"], *filter(os.path.exists, self.c["extra_paths"]),
+        paths = [*self.seen_roots.values(), *filter(os.path.exists, self.c["extra_paths"]),
                  *(str(self.work / name) for name in ("tree", "postgres", "git"))]
         result = self.restic("backup", "--json", "--quiet", "--tag", TAG, "--group-by", "host,tags",
                              "--exclude-file", str(patterns), *paths, stdout=subprocess.PIPE,

@@ -180,6 +180,10 @@ setting exclude "[\"$tmp/state\"]"
 broken "рабочая часть исключена" "снимок неполный"
 setting exclude '["node_modules"]'
 
+setting roots "[\"$tmp/home\", \"$tmp/projects\", \"$tmp/private\"]"
+broken "каталог переименован" "не найден"
+setting roots "[\"$tmp/home\", \"$tmp/projects\"]"
+
 touch "$tmp/docker-broken"
 broken "дамп базы" "базы проектов"
 rm "$tmp/docker-broken"
