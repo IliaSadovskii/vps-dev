@@ -147,3 +147,5 @@ backup_postgres_exclude_projects: []
 backup_postgres_exclude_databases: "(^|_)test(_|$)"
 # Эти обязаны быть запущены: не нашлась — копия считается неудачной.
 backup_postgres_required_projects: []
+# Стенд могли пересоздавать в эту минуту: через столько секунд ищем ещё раз.
+backup_postgres_retry_seconds: 60

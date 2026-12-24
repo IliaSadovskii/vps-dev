@@ -20,5 +20,6 @@
   'ignored_max_mb': backup_ignored_max_mb,
   'postgres_exclude_projects': backup_postgres_exclude_projects,
   'postgres_exclude_databases': backup_postgres_exclude_databases,
+  'postgres_retry_seconds': backup_postgres_retry_seconds,
   'postgres_required_projects': backup_postgres_required_projects,
 } | to_nice_json(ensure_ascii=False) }}

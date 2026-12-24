@@ -73,7 +73,7 @@ json.dump({
     "min_size_ratio": 0.5, "min_size_drop_mb": 1, "min_total_mb": 0,
     "roots": [f"{tmp}/home", f"{tmp}/projects"], "extra_paths": [], "exclude": ["node_modules"],
     "exclude_in_repos": ["node_modules"], "exclude_ignored": ["dist"], "ignored_max_mb": 5,
-    "postgres_exclude_projects": [], "postgres_exclude_databases": "_test$", "postgres_required_projects": [],
+    "postgres_exclude_projects": [], "postgres_exclude_databases": "_test$", "postgres_required_projects": [], "postgres_retry_seconds": 0,
 }, open(f"{tmp}/config.json", "w", encoding="utf-8"))
 EOF
 backup() { PATH="$tmp/bin:$PATH" VPS_DEV_BACKUP_CONFIG="$tmp/config.json" "$role/files/vps-dev-backup" "$@"; }

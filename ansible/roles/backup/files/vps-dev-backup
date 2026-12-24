@@ -426,17 +426,21 @@ class Backup:
                               **{"stdout": subprocess.PIPE, **kwargs}).stdout
 
     def postgres(self):
-        """Запущенные базы: (проект-служба, контейнер, пользователь, [(база, размер)])."""
-        found, projects = [], set()
-        listed = self.docker("ps", "--format", '{{.ID}}\t{{.Image}}\t{{.Names}}\t'
-                             '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}')
+        """Запущенные базы: (проект, проект-служба, контейнер, пользователь, [(база, размер)])."""
+        found = []
+        try:
+            listed = self.docker(
+                "ps", "--format", '{{.ID}}\t{{.Image}}\t{{.Names}}\t'
+                '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}')
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            self.problem("базы проектов", "docker не ответил")
+            return found
         for line in listed.decode().splitlines():
             container, image, name, project, service = line.split("\t")
             if not re.search(r"(^|/)(postgres|postgis|pgvector)[^/]*$", image):
                 continue
             if any(fnmatch.fnmatchcase(project or name, mask) for mask in self.c["postgres_exclude_projects"]):
                 continue
-            projects.add(project or name)
             label = f"{project}-{service}" if project else name
             try:
                 user = self.docker("exec", container, "sh", "-c", 'printf %s "${POSTGRES_USER:-postgres}"').decode()
@@ -444,15 +448,40 @@ class Backup:
                                    "select datname, pg_database_size(datname) from pg_database"
                                    " where datallowconn and not datistemplate order by 1").decode().splitlines()
             except subprocess.CalledProcessError as error:
-                self.problem("базы проектов", f"{label}: {error.stderr.decode(errors='replace').strip()}")
+                if self.running(container):
+                    self.problem("базы проектов", f"{label}: {error.stderr.decode(errors='replace').strip()}")
                 continue
             databases = [(db, int(size)) for db, size in (row.split("\t") for row in rows)
                          if not re.search(self.c["postgres_exclude_databases"], db)]
-            found.append((label, container, user, databases))
-        for project in self.c["postgres_required_projects"]:
-            if project not in projects:
-                self.problem("базы проектов", f"{project}: база не запущена")
+            found.append((project or name, label, container, user, databases))
         return found
+
+    def running(self, container):
+        try:
+            return self.docker("inspect", "-f", "{{.State.Running}}", container).strip() == b"true"
+        except subprocess.CalledProcessError:
+            return False
+
+    def stage_postgres(self):
+        """Стенды пересоздают и ночью. База, погасшая на ходу, — не сбой, если она
+        не обязательная; пересозданную найдёт второй проход."""
+        done, projects = set(), set()
+        for attempt in range(2):
+            gone = False
+            for project, label, *rest in self.postgres():
+                if label in done:
+                    continue
+                if self.dump_postgres(label, *rest):
+                    done.add(label)
+                    projects.add(project)
+                else:
+                    gone = True
+            missing = [name for name in self.c["postgres_required_projects"] if name not in projects]
+            if attempt or not (gone or missing):
+                break
+            time.sleep(self.c["postgres_retry_seconds"])
+        for name in missing:
+            self.problem("базы проектов", f"{name}: база не запущена")
 
     def dump_postgres(self, label, container, user, databases):
         place = self.work / "postgres" / label
@@ -468,7 +497,12 @@ class Backup:
                     with open(place / name, "rb") as dump:
                         self.docker("exec", "-i", container, "pg_restore", "--list", stdin=dump)
             except subprocess.CalledProcessError as error:
+                if not self.running(container):
+                    log(f"· {label}: база погашена во время копии")
+                    shutil.rmtree(place)
+                    return False
                 self.problem("базы проектов", f"{label}/{name}: {error.stderr.decode(errors='replace').strip()}")
+        return True
 
     # --- Порядок шагов --------------------------------------------------------
 
@@ -479,11 +513,7 @@ class Backup:
             self.seen_roots[(info.st_dev, info.st_ino)] = top
         for top in self.c["roots"]:
             self.walk(top)
-        try:
-            return self.postgres()
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            self.problem("базы проектов", "docker не ответил")
-            return []
+        return self.postgres()
 
     def need_space(self, databases):
         need = sum(size for _, size in self.sqlite)
@@ -500,7 +530,7 @@ class Backup:
         if free < need + reserve:
             raise Fail("на диске мало места для временных файлов")
 
-    def stage(self, databases):
+    def stage(self):
         for name in ("tree", "postgres", "git"):
             (self.work / name).mkdir()
         # В каталоги репозиториев пишет git от имени их владельца.
@@ -510,7 +540,7 @@ class Backup:
             (self.work / path).chmod(0o700)
         self.timed("git", self.stage_git)
         self.timed("sqlite", lambda: [self.copy_sqlite(path) for path, _ in self.sqlite])
-        self.timed("postgres", lambda: [self.dump_postgres(*item) for item in databases])
+        self.timed("postgres", self.stage_postgres)
         for name in ("tree", "postgres", "git"):
             self.sizes[name] = sum(f.lstat().st_size for f in (self.work / name).rglob("*") if f.is_file())
 
@@ -619,7 +649,7 @@ class Backup:
         self.timed("обход", lambda: setattr(self, "found", self.collect()))
         self.check_space(self.need_space(self.found))
         self.work.mkdir()
-        self.stage(self.found)
+        self.stage()
         self.timed("restic", self.snapshot)
         self.compare_sizes()
         if not self.problems:
@@ -710,7 +740,7 @@ def plan(config):
     print("Репозитории:", *sorted(backup.repos), sep="\n  ")
     print("Базы sqlite:", *(f"{size >> 20:6} МБ  {path}" for path, size in sorted(backup.sqlite)), sep="\n  ")
     print("Базы проектов:", *(f"{label}: " + ", ".join(db for db, _ in listed)
-                              for label, _, _, listed in databases), sep="\n  ")
+                              for _, label, _, _, listed in databases), sep="\n  ")
     print(f"Временно нужно до {backup.need_space(databases) / GIB:.1f} ГБ")
     return 1 if backup.problems else 0
 
