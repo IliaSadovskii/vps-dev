@@ -315,6 +315,10 @@
       tags: [updates]
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
             or ((dev_migrated_services | default({})).updates | default(false) | bool)
+      vars:
+        # Роли этих служб на перенесённой машине удержаны: кнопка записала бы
+        # новую версию и отчиталась об успехе, ничего не обновив.
+        updates_hidden: "{{ ['monitor', 'dbclient'] if dev_preserve_migrated_runtime | default(false) | bool else [] }}"
 
     # Ловушка почты для проектов.
     - role: mail

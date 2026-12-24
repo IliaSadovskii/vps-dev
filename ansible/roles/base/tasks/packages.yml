@@ -32,6 +32,7 @@
       - ca-certificates
       - rsync             # обвязка присылает репозиторий на машину для прогона
                           # Ansible на месте (см. roles/pull)
+      - unattended-upgrades  # обновления безопасности — upgrades.yml
     state: present
 
 - name: Часовой пояс

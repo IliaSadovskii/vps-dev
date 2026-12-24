@@ -1,0 +1,94 @@
+# Обновления безопасности: сами, ночью и без перезагрузки машины.
+#
+# Ставит их штатный unattended-upgrades, и только из репозиториев Ubuntu:
+# Docker, Node.js и Tailscale приходят из своих источников, их он не трогает.
+# Опасен не он, а needrestart: после обновления общей библиотеки (libc) тот
+# сам перезапускает все службы, которые её держат. Docker он обходит и без
+# нас, а containerd и Paseo — нет: оборвались бы контейнеры и сессии агентов.
+
+- name: Ставить обновления безопасности, машину не перезагружать
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/52vps-dev-upgrades
+    content: |
+      // Управляется Ansible: roles/base/tasks/upgrades.yml
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      Unattended-Upgrade::Automatic-Reboot "false";
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Каталог настроек needrestart
+  ansible.builtin.file:
+    path: /etc/needrestart/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Каких служб needrestart не перезапускает
+  # Со старой библиотекой они работают до своего перезапуска или перезагрузки.
+  ansible.builtin.copy:
+    dest: /etc/needrestart/conf.d/vps-dev.conf
+    content: |
+      # Управляется Ansible: roles/base/tasks/upgrades.yml
+      {% for service in base_needrestart_keep %}
+      $nrconf{override_rc}->{qr(^{{ service }}\.service$)} = 0;
+      {% endfor %}
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Каталоги расписаний apt
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.timer.d"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop: [apt-daily, apt-daily-upgrade]
+
+- name: Ночное расписание обновлений
+  # Persistent выключен: пропущенный запуск не догоняется среди дня.
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.unit }}.timer.d/vps-dev.conf"
+    content: |
+      # Управляется Ansible: roles/base/tasks/upgrades.yml
+      [Timer]
+      OnCalendar=
+      OnCalendar={{ item.at }}
+      RandomizedDelaySec=0
+      Persistent=false
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - { unit: apt-daily, at: "{{ base_apt_update_oncalendar }}" }
+    - { unit: apt-daily-upgrade, at: "{{ base_apt_upgrade_oncalendar }}" }
+  register: base_apt_timers
+
+- name: Расписания обновлений включены
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.timer"
+    masked: false
+    enabled: true
+    state: "{{ 'restarted' if base_apt_timers is changed else 'started' }}"
+    daemon_reload: "{{ base_apt_timers is changed }}"
+  loop: [apt-daily, apt-daily-upgrade]
+
+- name: Есть ли служба unattended-upgrades
+  # В сухом прогоне на свежей машине пакета ещё нет.
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system/unattended-upgrades.service
+  register: base_unattended_unit
+  check_mode: false
+  when: ansible_check_mode
+
+- name: Служба unattended-upgrades включена
+  # Сама не обновляет: не даёт выключить машину посреди установки пакета.
+  ansible.builtin.systemd_service:
+    name: unattended-upgrades
+    masked: false
+    enabled: true
+    state: started
+  when: not (ansible_check_mode and not (base_unattended_unit.stat.exists | default(false)))

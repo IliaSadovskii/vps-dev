@@ -20,7 +20,7 @@
     owner: "{{ updates_user }}"
     group: "{{ updates_user }}"
     mode: '0644'
-    content: "{{ updates_services | to_nice_json }}\n"
+    content: "{{ updates_services | rejectattr('id', 'in', updates_hidden) | list | to_nice_json }}\n"
 
 # Страница помнит последние версии (latest.json) и прежние, на которые можно
 # вернуться (state.json, ключ previous), по id службы — и сама записи не

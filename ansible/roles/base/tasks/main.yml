@@ -50,6 +50,10 @@
   ansible.builtin.import_tasks: packages.yml
   tags: [base, packages]
 
+- name: Обновления безопасности
+  ansible.builtin.import_tasks: upgrades.yml
+  tags: [base, upgrades]
+
 - name: Сетевой hotplug cloud-init
   ansible.builtin.import_tasks: cloud-init.yml
   tags: [base, cloud-init]
