@@ -1,0 +1,11 @@
+# Управляется Ansible: roles/backup/templates/vps-dev-backup.timer.j2
+[Unit]
+Description=Копия данных машины каждую ночь
+
+[Timer]
+OnCalendar={{ backup_oncalendar }}
+# Машина ночью стояла — копия делается сразу после загрузки.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

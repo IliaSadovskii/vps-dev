@@ -188,6 +188,11 @@
       when: not (dev_preserve_migrated_runtime | default(false) | bool)
             or ((dev_migrated_services | default({})).heartbeat | default(false) | bool)
 
+    # Ночная зашифрованная копия данных в Cloudflare R2. Без ключей на машине
+    # только ставит файлы и расписание не включает.
+    - role: backup
+      tags: [backup]
+
     # ═══ Рабочее место ═══════════════════════════════════════════════════
 
     # Три вещи из старого agent-vps, аналогов которым у листейта нет:

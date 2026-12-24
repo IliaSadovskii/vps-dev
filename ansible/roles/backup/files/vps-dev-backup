@@ -1,0 +1,878 @@
+#!/usr/bin/python3 -I
+"""Ночная зашифрованная копия данных машины в хранилище restic (Cloudflare R2).
+
+  vps-dev-backup setup             спросить ключ хранилища и включить расписание
+  vps-dev-backup setup --existing  новая машина: пароль restic уже есть, расписание
+                                   включить потом
+  vps-dev-backup enable            включить расписание и сделать копию
+  vps-dev-backup show-password     один раз показать пароль restic
+  vps-dev-backup run               сделать копию сейчас
+  vps-dev-backup plan              что вошло бы в копию, ничего не делая
+  vps-dev-backup restore ПУТЬ [--to КАТАЛОГ] [--snapshot ID]
+  vps-dev-backup restic …          restic с адресом и ключами этой машины
+
+Живые каталоги restic читает прямо с места. То, что так скопировать нельзя,
+сначала выгружается в рабочий каталог (<state_dir>/work) и уходит тем же
+снимком:
+
+  tree/      согласованные копии баз sqlite и файлы, которые git игнорирует,
+             под своими полными путями
+  postgres/  дампы баз из запущенных контейнеров
+  git/       bundle каждого репозитория: всё, чего нет в основной ветке
+             на сервере git, stash и незакоммиченное
+
+Шаг не удался — остальные всё равно выполняются и снимок делается, но код
+возврата ненулевой, уходит уведомление, а старые снимки не удаляются.
+"""
+
+import argparse
+import fcntl
+import fnmatch
+import getpass
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+CONFIG = os.environ.get("VPS_DEV_BACKUP_CONFIG", "/etc/vps-dev/backup.json")
+KEYS = ("RESTIC_REPOSITORY", "RESTIC_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+TAG = "vps-dev-backup"
+SQLITE_MAGIC = b"SQLite format 3\0"
+SQLITE_TAILS = ("-wal", "-shm", "-journal")
+GIB = 1 << 30
+
+
+class Fail(Exception):
+    """Дальше продолжать нельзя. Текст уходит в уведомление: без имён и секретов."""
+
+
+def log(text):
+    print(text, flush=True)
+
+
+# ═══ Настройки и секреты ═════════════════════════════════════════════════
+
+def read_env(path):
+    """KEY=VALUE построчно. Файл не исполняем."""
+    try:
+        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    pairs = (line.split("=", 1) for line in lines if "=" in line and not line.lstrip().startswith("#"))
+    return {key.strip(): value.strip() for key, value in pairs}
+
+
+def missing_keys(env):
+    need = KEYS if env.get("RESTIC_REPOSITORY", "").startswith("s3:") else KEYS[:2]
+    return [key for key in need if not env.get(key)]
+
+
+def write_private(path, text):
+    """Записать файл root 0600 целиком или никак."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(name, 0o600)
+        os.replace(name, path)
+    except BaseException:
+        os.unlink(name)
+        raise
+
+
+# ═══ Сама копия ══════════════════════════════════════════════════════════
+
+def as_user(uid, gid):
+    """Чужие базы и репозитории открываем под их владельцем, а не под root:
+    sqlite не оставит рядом файлов root, а настройки git не исполнятся от root."""
+    if os.geteuid() != 0 or uid == 0:
+        return {}
+    return {"user": uid, "group": gid, "extra_groups": []}
+
+
+def matcher(patterns):
+    """Как у restic: «/a/b» — от корня, «a/b» — конец пути в любом месте; * не переходит через /.
+    Обход идёт сверху и в исключённое не заходит, поэтому хватает сравнения с концом."""
+    def one(pattern):
+        body = re.escape(pattern.strip("/")).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+        return f"/{body}" if pattern.startswith("/") else f"(?:.*/)?{body}"
+    return re.compile("|".join(map(one, patterns)) or r"(?!)").fullmatch
+
+
+def escape(path):
+    return re.sub(r"([\\*?\[])", r"\\\1", path)
+
+
+class Backup:
+    def __init__(self, config):
+        self.c = config
+        self.state = pathlib.Path(config["state_dir"])
+        self.work = self.state / "work"
+        self.env = read_env(config["env_file"])
+        self.match_excluded = matcher(config["exclude"])
+        self.match_nested = matcher([*config["exclude"], *config["exclude_in_repos"]])
+        self.match_ignored = matcher([*config["exclude_in_repos"], *config["exclude_ignored"]])
+        self.problems = {}   # что не удалось → сколько раз
+        self.sizes = {}      # часть копии → байт
+        self.repos = {}      # общий каталог git → каталог, где нашли
+        self.sqlite = []     # (путь, размер)
+        self.skip = []       # полные пути, которые restic не читает с места
+        self.seen_roots = {}
+
+    def problem(self, step, detail):
+        self.problems[step] = self.problems.get(step, 0) + 1
+        log(f"✖ {step}: {detail}")
+
+    # --- restic ---------------------------------------------------------
+
+    def restic(self, *args, **kwargs):
+        env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/root",
+            "RESTIC_CACHE_DIR": str(self.state / "cache"),
+            "RESTIC_HOST": self.c["host"],
+            "TMPDIR": str(self.state),
+            **self.c.get("restic_env", {}),
+            **self.env,
+        }
+        return subprocess.run([self.c["restic"], *args], env=env, check=False, **kwargs)
+
+    def open_repository(self, create):
+        try:
+            result = self.restic("cat", "config", capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            raise Fail("хранилище не отвечает") from None
+        if result.returncode == 10 and create:
+            log("→ Хранилища ещё нет — завожу")
+            result = self.restic("init", capture_output=True, text=True)
+        if result.returncode == 12:
+            raise Fail("пароль restic не подходит к хранилищу")
+        if result.returncode != 0:
+            log(result.stderr.strip())
+            raise Fail("хранилище недоступно")
+
+    # --- Обход каталогов --------------------------------------------------
+
+    def excluded(self, path):
+        return self.match_excluded(path) is not None
+
+    def walk(self, top):
+        """Найти репозитории и базы sqlite. Содержимое репозиториев restic
+        с места не читает: коммиты и правки идут bundle, прочее — tree/."""
+        stack = [top]
+        while stack:
+            path = stack.pop()
+            try:
+                info = os.stat(path)
+                key = (info.st_dev, info.st_ino)
+                # Один каталог под двумя путями (bind) копируем один раз.
+                if self.seen_roots.get(key, path) != path:
+                    self.skip.append(path)
+                    continue
+                entries = list(os.scandir(path))
+            except FileNotFoundError:
+                continue
+            if any(entry.name == ".git" for entry in entries) and self.add_repo(path):
+                self.skip.append(path)
+                # Внутри могут лежать другие репозитории, о которых этот не знает.
+                stack += self.nested_repos(path)
+                continue
+            for entry in entries:
+                if entry.is_symlink() or self.excluded(entry.path):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    self.look_at_file(entry.path)
+
+    def nested_repos(self, top):
+        found = []
+        for path, dirs, _ in os.walk(top):
+            dirs[:] = [d for d in dirs if d != ".git" and not self.match_nested(f"{path}/{d}")
+                       and not os.path.islink(f"{path}/{d}")]
+            for name in list(dirs):
+                if os.path.lexists(f"{path}/{name}/.git"):
+                    dirs.remove(name)
+                    found.append(f"{path}/{name}")
+        return found
+
+    def look_at_file(self, path):
+        try:
+            size = os.stat(path).st_size
+            with open(path, "rb") as file:
+                if file.read(16) != SQLITE_MAGIC:
+                    return False
+        except FileNotFoundError:
+            return False
+        self.sqlite.append((path, size))
+        self.skip += [path, *(path + tail for tail in SQLITE_TAILS)]
+        return True
+
+    # --- git --------------------------------------------------------------
+
+    def git(self, cwd, *args, env=None, git_dir=None, **kwargs):
+        owner = os.stat(cwd)
+        command = ["git", "-c", "pack.threads=1", "-c", "gc.auto=0"]
+        if git_dir:
+            command.append(f"--git-dir={git_dir}")
+        return subprocess.run(
+            [*command, *args], cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": self.c["home"], "LC_ALL": "C.UTF-8",
+                 "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", **(env or {})},
+            **as_user(owner.st_uid, owner.st_gid), **kwargs).stdout
+
+    def add_repo(self, path):
+        try:
+            common = self.git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        except subprocess.CalledProcessError:
+            # Не репозиторий или сломан: копируем как обычные файлы вместе с .git.
+            log(f"· {path}: git его не открывает, копирую файлами")
+            return False
+        self.repos.setdefault(os.path.realpath(os.fsdecode(common).rstrip("\n")), path)
+        return True
+
+    def worktrees(self, common):
+        found, current = [], {}
+        for line in os.fsdecode(self.git(common, "worktree", "list", "--porcelain", "-z")).split("\0"):
+            key, _, value = line.partition(" ")
+            if key == "worktree":
+                current = {"path": value}
+                found.append(current)
+            elif key in ("HEAD", "bare"):
+                current[key] = value
+        return [tree for tree in found if "bare" not in tree]
+
+    def bundle(self, common):
+        """Один файл на репозиторий. Служебные ссылки и коммиты с правками
+        собираем во временном репозитории поверх чужих объектов, поэтому
+        в исходном не меняется ничего."""
+        owner = os.stat(common)
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", common.removesuffix("/.git").strip("/"))
+        place = self.work / "git" / name
+        place.mkdir(parents=True)
+        os.chown(place, owner.st_uid, owner.st_gid)
+        temp = place / "tmp.git"
+        try:
+            self.fill_bundle(common, place, temp)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def fill_bundle(self, common, place, temp):
+        self.git(place, "init", "-q", "--bare", str(temp))
+        alternates = temp / "objects/info/alternates"
+        alternates.write_text(f"{common}/objects\n", encoding="utf-8")
+        alternates.chmod(0o644)
+
+        refs, zero = {}, "0" * 40
+        listed = self.git(common, "for-each-ref", "--format=%(objectname) %(refname)",
+                          "refs/heads", "refs/tags", "refs/notes")
+        for line in os.fsdecode(listed).splitlines():
+            sha, ref = line.split(" ", 1)
+            refs[ref] = sha
+        if self.git(common, "for-each-ref", "refs/stash"):
+            stashes = self.git(common, "log", "-g", "--format=%H", "refs/stash", "--").decode().split()
+            refs.update({f"refs/stashes/{n}": sha for n, sha in enumerate(stashes)})
+
+        places = {}
+        for n, tree in enumerate(self.worktrees(common)):
+            path, head = tree["path"], tree.get("HEAD", zero)
+            label = f"{n}-" + re.sub(r"[^A-Za-z0-9_-]", "_", os.path.basename(path))
+            places[label] = path
+            if head != zero:
+                refs[f"refs/worktrees/{label}/head"] = head
+            if os.path.isdir(path):
+                try:
+                    changed = self.commit_changes(path, common, temp, head if head != zero else None)
+                except subprocess.CalledProcessError as error:
+                    self.problem("незакоммиченное", f"{path}: {error.stderr.decode(errors='replace').strip()}")
+                    continue
+                if changed:
+                    refs[f"refs/worktrees/{label}/changes"] = changed
+                self.copy_ignored(path)
+
+        self.git(place, "update-ref", "--stdin", git_dir=temp,
+                 input="".join(f"create {ref} {sha}\n" for ref, sha in refs.items()).encode())
+        base = self.base(common)
+        limit = ["--not", base] if base else []
+        if refs and int(self.git(place, "rev-list", "--count", "--all", *limit, git_dir=temp)):
+            self.git(place, "bundle", "create", "-q", str(place / "repo.bundle"), "--all", *limit, git_dir=temp)
+            self.git(place, "bundle", "verify", "-q", str(place / "repo.bundle"), git_dir=temp)
+        shutil.copyfile(f"{common}/config", place / "config")
+        (place / "info.json").write_text(json.dumps(
+            {"repository": common, "base": base, "refs": refs, "worktrees": places},
+            ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def base(self, common):
+        """Коммит основной ветки на сервере git: её историю не копируем. Прочие
+        ветки сервера сюда не входят — после слияния их там удаляют."""
+        for ref in ("origin/HEAD", "origin/main", "origin/master"):
+            try:
+                return self.git(common, "rev-parse", "-q", "--verify", f"refs/remotes/{ref}^{{commit}}").decode().strip()
+            except subprocess.CalledProcessError:
+                continue
+        return None
+
+    def commit_changes(self, path, common, temp, head):
+        index = temp / "index"
+        real = os.fsdecode(self.git(path, "rev-parse", "--path-format=absolute", "--git-path", "index")).rstrip("\n")
+        index.unlink(missing_ok=True)
+        if os.path.exists(real):
+            shutil.copyfile(real, index)
+            owner = os.stat(path)
+            os.chown(index, owner.st_uid, owner.st_gid)
+        env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(temp / "objects"),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": f"{common}/objects",
+               # Дата одна и та же: без правок bundle каждую ночь совпадает байт в байт.
+               **{f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in
+                  (("NAME", "vps-dev-backup"), ("EMAIL", "backup@localhost"), ("DATE", "2000-01-01T00:00:00Z"))}}
+        for attempt in range(3):
+            try:
+                self.git(path, "add", "-A", "--", ".",
+                         *(f":(exclude,glob)**/{name}/**" for name in self.c["exclude_in_repos"]), env=env)
+                break
+            except subprocess.CalledProcessError:
+                # Файл исчез, пока git его читал: агенты работают и ночью.
+                if attempt == 2:
+                    raise
+                time.sleep(2)
+        tree = self.git(path, "write-tree", env=env).decode().strip()
+        if head and tree == self.git(path, "rev-parse", f"{head}^{{tree}}").decode().strip():
+            return None
+        parent = ["-p", head] if head else []
+        return self.git(path, "commit-tree", tree, *parent, "-m", "Незакоммиченное", env=env).decode().strip()
+
+    def copy_ignored(self, top):
+        """Что git игнорирует и что не соберётся заново: .env, ключи, локальные настройки."""
+        listed = self.git(top, "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z")
+        for name in filter(None, os.fsdecode(listed).split("\0")):
+            path = f"{top}/{name}".rstrip("/")
+            if self.repo_excluded(top, path) or os.path.islink(path):
+                continue
+            if not os.path.isdir(path):
+                self.copy_local(path)
+                continue
+            for folder, dirs, files in os.walk(path):
+                if ".git" in dirs or ".git" in files:
+                    dirs[:] = []
+                    continue
+                dirs[:] = [d for d in dirs if not self.repo_excluded(top, f"{folder}/{d}")]
+                for file in files:
+                    if not self.repo_excluded(top, f"{folder}/{file}"):
+                        self.copy_local(f"{folder}/{file}")
+
+    def repo_excluded(self, top, path):
+        # git отдаёт и вложенный путь сразу — проверяем каждого предка.
+        while path != top:
+            if self.excluded(path) or self.match_ignored(path[len(top) + 1:]):
+                return True
+            path = os.path.dirname(path)
+        return False
+
+    def copy_local(self, path):
+        try:
+            info = os.lstat(path)
+            if not os.path.isfile(path) or os.path.islink(path):
+                return
+            if self.look_at_file(path):
+                return
+            if info.st_size > self.c["ignored_max_mb"] << 20:
+                log(f"· не копирую, больше {self.c['ignored_max_mb']} МБ: {path}")
+                return
+            target = self.tree(path)
+            shutil.copy2(path, target, follow_symlinks=False)
+            os.chown(target, info.st_uid, info.st_gid)
+        except FileNotFoundError:
+            pass
+
+    def tree(self, path):
+        target = self.work / "tree" / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+
+    # --- sqlite -----------------------------------------------------------
+
+    def copy_sqlite(self, path):
+        info = os.stat(path)
+        with tempfile.TemporaryDirectory(dir=self.work, prefix="sqlite-") as temp:
+            os.chown(temp, info.st_uid, info.st_gid)
+            copy = f"{temp}/copy"
+            result = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "_sqlite", path, copy],
+                                    capture_output=True, text=True, check=False,
+                                    **as_user(info.st_uid, info.st_gid))
+            if result.returncode:
+                if os.path.exists(path):
+                    self.problem("базы sqlite", f"{path}: {result.stderr.strip().splitlines()[-1:]}")
+                return
+            os.chmod(copy, info.st_mode & 0o7777)
+            os.replace(copy, self.tree(path))
+
+    # --- postgres -----------------------------------------------------------
+
+    def docker(self, *args, **kwargs):
+        return subprocess.run(["docker", *args], check=True, stderr=subprocess.PIPE,
+                              **{"stdout": subprocess.PIPE, **kwargs}).stdout
+
+    def postgres(self):
+        """Запущенные базы: (проект-служба, контейнер, пользователь, [(база, размер)])."""
+        found, projects = [], set()
+        listed = self.docker("ps", "--format", '{{.ID}}\t{{.Image}}\t{{.Names}}\t'
+                             '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}')
+        for line in listed.decode().splitlines():
+            container, image, name, project, service = line.split("\t")
+            if not re.search(r"(^|/)(postgres|postgis|pgvector)[^/]*$", image):
+                continue
+            if any(fnmatch.fnmatchcase(project or name, mask) for mask in self.c["postgres_exclude_projects"]):
+                continue
+            projects.add(project or name)
+            label = f"{project}-{service}" if project else name
+            try:
+                user = self.docker("exec", container, "sh", "-c", 'printf %s "${POSTGRES_USER:-postgres}"').decode()
+                rows = self.docker("exec", container, "psql", "-U", user, "-d", "postgres", "-XAtq", "-F", "\t", "-c",
+                                   "select datname, pg_database_size(datname) from pg_database"
+                                   " where datallowconn and not datistemplate order by 1").decode().splitlines()
+            except subprocess.CalledProcessError as error:
+                self.problem("базы проектов", f"{label}: {error.stderr.decode(errors='replace').strip()}")
+                continue
+            databases = [(db, int(size)) for db, size in (row.split("\t") for row in rows)
+                         if not re.search(self.c["postgres_exclude_databases"], db)]
+            found.append((label, container, user, databases))
+        for project in self.c["postgres_required_projects"]:
+            if project not in projects:
+                self.problem("базы проектов", f"{project}: база не запущена")
+        return found
+
+    def dump_postgres(self, label, container, user, databases):
+        place = self.work / "postgres" / label
+        place.mkdir(parents=True)
+        commands = {"globals.sql": ["pg_dumpall", "-U", user, "--globals-only"]}
+        commands |= {f"{db.replace('/', '_')}.dump": ["pg_dump", "-U", user, "-Fc", "-Z0", "-d", db]
+                     for db, _ in databases}
+        for name, command in commands.items():
+            try:
+                with open(place / name, "wb") as out:
+                    self.docker("exec", container, *command, stdout=out)
+                if name.endswith(".dump"):
+                    with open(place / name, "rb") as dump:
+                        self.docker("exec", "-i", container, "pg_restore", "--list", stdin=dump)
+            except subprocess.CalledProcessError as error:
+                self.problem("базы проектов", f"{label}/{name}: {error.stderr.decode(errors='replace').strip()}")
+
+    # --- Порядок шагов --------------------------------------------------------
+
+    def collect(self):
+        """Что копировать. Ничего не пишет."""
+        for top in self.c["roots"]:
+            info = os.stat(top)
+            self.seen_roots[(info.st_dev, info.st_ino)] = top
+        for top in self.c["roots"]:
+            self.walk(top)
+        try:
+            return self.postgres()
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            self.problem("базы проектов", "docker не ответил")
+            return []
+
+    def need_space(self, databases):
+        need = sum(size for _, size in self.sqlite)
+        need += sum(size for *_, listed in databases for _, size in listed)
+        for common in self.repos:
+            packs = pathlib.Path(common, "objects")
+            need += sum(file.stat().st_size for file in packs.rglob("*") if file.is_file())
+        return need
+
+    def check_space(self, need):
+        free = shutil.disk_usage(self.state).free
+        reserve = self.c["reserve_gb"] * GIB
+        log(f"→ Временно нужно до {need / GIB:.1f} ГБ, свободно {free / GIB:.1f} ГБ, запас {self.c['reserve_gb']} ГБ")
+        if free < need + reserve:
+            raise Fail("на диске мало места для временных файлов")
+
+    def stage(self, databases):
+        for name in ("tree", "postgres", "git"):
+            (self.work / name).mkdir()
+        # В каталоги репозиториев пишет git от имени их владельца.
+        self.work.chmod(0o711)
+        (self.work / "git").chmod(0o711)
+        for path in ("tree", "postgres"):
+            (self.work / path).chmod(0o700)
+        self.timed("git", self.stage_git)
+        self.timed("sqlite", lambda: [self.copy_sqlite(path) for path, _ in self.sqlite])
+        self.timed("postgres", lambda: [self.dump_postgres(*item) for item in databases])
+        for name in ("tree", "postgres", "git"):
+            self.sizes[name] = sum(f.lstat().st_size for f in (self.work / name).rglob("*") if f.is_file())
+
+    def stage_git(self):
+        for common in sorted(self.repos):
+            try:
+                self.bundle(common)
+            except (subprocess.CalledProcessError, OSError) as error:
+                detail = getattr(error, "stderr", None) or str(error).encode()
+                self.problem("репозитории", f"{common}: {detail.decode(errors='replace').strip()}")
+
+    def timed(self, name, step):
+        started = time.monotonic()
+        step()
+        log(f"  {name}: {time.monotonic() - started:.0f} с")
+
+    def snapshot(self):
+        patterns = self.state / "work" / "exclude"
+        own = [str(self.state / "cache"), str(patterns)]
+        patterns.write_text("\n".join([*self.c["exclude"], *map(escape, [*self.skip, *own])]) + "\n", encoding="utf-8")
+        paths = [*self.c["roots"], *filter(os.path.exists, self.c["extra_paths"]),
+                 *(str(self.work / name) for name in ("tree", "postgres", "git"))]
+        result = self.restic("backup", "--json", "--quiet", "--tag", TAG, "--group-by", "host,tags",
+                             "--exclude-file", str(patterns), *paths, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        summary = {}
+        unread = 0
+        for line in (result.stdout + result.stderr).splitlines():
+            try:
+                message = json.loads(line)
+            except ValueError:
+                log(line)
+                continue
+            if message.get("message_type") == "summary":
+                summary = message
+            elif message.get("message_type") == "error":
+                # Файл исчез между чтением каталога и самим файлом — норма для живой машины.
+                item = message.get("item", "")
+                if not item or os.path.lexists(item):
+                    unread += 1
+                    log(f"✖ не прочитан {item}: {message.get('error', {}).get('message')}")
+        if result.returncode not in (0, 3) or not summary.get("snapshot_id"):
+            raise Fail("restic не сделал снимок")
+        if unread:
+            self.problem("чтение файлов", f"не прочитано: {unread}")
+        total = summary["total_bytes_processed"]
+        self.sizes["files"] = total - sum(self.sizes.values())
+        log(f"✔ Снимок {summary['snapshot_id'][:8]}: {total / GIB:.2f} ГБ, "
+            f"новых данных {summary.get('data_added_packed', 0) / GIB:.2f} ГБ")
+
+    def compare_sizes(self):
+        """Часть копии резко похудела — скорее всего, данные пропали. Сравниваем
+        с прошлой ночью; следующая сравнится уже с этой, тревога не повторяется."""
+        file = self.state / "sizes.json"
+        try:
+            before = json.loads(file.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            before = {}
+        for name, size in self.sizes.items():
+            was = before.get(name, 0)
+            if size < was * self.c["min_size_ratio"] and was - size > self.c["min_size_drop_mb"] << 20:
+                self.problem("копия слишком маленькая", f"{name}: было {was}, стало {size}")
+        if sum(self.sizes.values()) < self.c["min_total_mb"] << 20:
+            self.problem("копия слишком маленькая", f"всего {sum(self.sizes.values())} байт")
+        file.write_text(json.dumps(self.sizes), encoding="utf-8")
+
+    def clean_repository(self):
+        """Сроки хранения — каждую ночь, освобождение места и проверка — раз в неделю."""
+        keep = self.c["keep"]
+        if self.restic("forget", "--quiet", "--tag", TAG, "--group-by", "host,tags",
+                       "--host", self.c["host"], "--keep-daily", str(keep["daily"]),
+                       "--keep-weekly", str(keep["weekly"]), "--keep-monthly", str(keep["monthly"])).returncode:
+            self.problem("удаление старых снимков", "restic forget не прошёл")
+        mark = self.state / "last-check"
+        if mark.exists() and time.time() - mark.stat().st_mtime < 6.5 * 86400:
+            return
+        if self.restic("prune", "--quiet").returncode:
+            self.problem("удаление старых снимков", "restic prune не прошёл")
+        # Содержимое — по частям: за check_parts недель перечитывается всё хранилище.
+        parts = self.c["check_parts"]
+        part = int(time.time() // (7 * 86400)) % parts + 1
+        if self.restic("check", "--quiet", f"--read-data-subset={part}/{parts}").returncode:
+            self.problem("проверка целостности", "restic check нашёл ошибки")
+        else:
+            mark.touch()
+
+    def make(self):
+        if missing := missing_keys(self.env):
+            raise Fail("не заполнен файл с ключами хранилища: " + ", ".join(missing))
+        started = time.monotonic()
+        self.restic("unlock", "--quiet", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.open_repository(create=True)
+        self.timed("обход", lambda: setattr(self, "found", self.collect()))
+        self.check_space(self.need_space(self.found))
+        self.work.mkdir()
+        self.stage(self.found)
+        self.timed("restic", self.snapshot)
+        self.compare_sizes()
+        if not self.problems:
+            self.timed("хранение и проверка", self.clean_repository)
+        if self.problems:
+            raise Fail("; ".join(f"{step} ({count})" for step, count in self.problems.items()))
+        (self.state / "last-success").touch()
+        log(f"✔ Копия готова за {(time.monotonic() - started) / 60:.1f} мин")
+
+    def clean(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+        if self.work.exists():
+            log("⚠ рабочий каталог не удалился")
+
+
+# ═══ Команды ═════════════════════════════════════════════════════════════
+
+def notify(config, text):
+    url = read_env(config["notify_file"]).get("BACKUP_NTFY_URL")
+    if not url:
+        log("⚠ уведомлять некуда: адрес ntfy не задан")
+        return
+    # Заголовки HTTP — латиница, поэтому кириллица идёт в теле.
+    request = urllib.request.Request(
+        url, data=f"{config['host']}: резервная копия не удалась — {text}".encode(),
+        headers={"Title": f"{config['host']}: backup", "Priority": "high", "Tags": "warning"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=10):
+                return
+        except OSError:
+            time.sleep(attempt * 5)
+    log("⚠ уведомление не доставлено")
+
+
+def lock(config):
+    """Один запуск разом. Замок снимает ядро, даже если процесс убит."""
+    state = pathlib.Path(config["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o755)  # сквозь него ходит git от имени владельца репозиториев
+    file = open(state / "lock", "w", encoding="utf-8")  # noqa: SIM115
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        file.close()
+        return None
+    return file
+
+
+def run(config):
+    held = lock(config)
+    if held is None:
+        log("✖ Копия уже идёт")
+        return 75
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    backup = Backup(config)
+    backup.clean()  # остаток убитого запуска
+    try:
+        backup.make()
+        return 0
+    except Fail as error:
+        reason = str(error)
+    except Exception as error:  # noqa: BLE001 — любая поломка обязана дойти до владельца
+        log(f"✖ {type(error).__name__}: {error}")
+        reason = "внутренняя ошибка, подробности в журнале"
+    finally:
+        backup.clean()
+        held.close()
+    log(f"✖ {reason}")
+    notify(config, reason)
+    return 1
+
+
+def after_service(config):
+    """ExecStopPost: процесс убит (память, время, сигнал) и сам не сообщил."""
+    if os.environ.get("SERVICE_RESULT", "success") in ("success", "exit-code"):
+        return 0
+    if held := lock(config):
+        Backup(config).clean()
+        held.close()
+    notify(config, "запуск прерван системой")
+    return 0
+
+
+def plan(config):
+    backup = Backup(config)
+    databases = backup.collect()
+    print("Репозитории:", *sorted(backup.repos), sep="\n  ")
+    print("Базы sqlite:", *(f"{size >> 20:6} МБ  {path}" for path, size in sorted(backup.sqlite)), sep="\n  ")
+    print("Базы проектов:", *(f"{label}: " + ", ".join(db for db, _ in listed)
+                              for label, _, _, listed in databases), sep="\n  ")
+    print(f"Временно нужно до {backup.need_space(databases) / GIB:.1f} ГБ")
+    return 1 if backup.problems else 0
+
+
+def ask(prompt, pattern, hint):
+    for _ in range(3):
+        value = getpass.getpass(f"{prompt} (ввод не показывается): ").strip()
+        if re.fullmatch(pattern, value):
+            return value
+        print(f"  Не похоже: {hint}. Ещё раз.")
+    raise SystemExit("✖ Ничего не записано")
+
+
+def setup(config, existing):
+    if os.geteuid() != 0:
+        raise SystemExit("✖ Нужен root: sudo vps-dev-backup setup")
+    env = read_env(config["env_file"])
+    account = ask("Account ID", r"[0-9a-f]{32}", "нужны 32 знака 0-9 и a-f")
+    key = ask("Access Key ID", r"[0-9a-f]{32}", "нужны 32 знака 0-9 и a-f")
+    secret = ask("Secret Access Key", r"[0-9a-f]{64}", "нужны 64 знака 0-9 и a-f")
+    password = env.get("RESTIC_PASSWORD")
+    if existing:
+        password = ask("Пароль restic из менеджера паролей", r"\S{8,}", "пароль без пробелов")
+    env = {
+        "RESTIC_REPOSITORY": f"s3:https://{account}.r2.cloudflarestorage.com/{config['bucket']}",
+        "RESTIC_PASSWORD": password or secrets.token_urlsafe(32),
+        "AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret, "AWS_DEFAULT_REGION": "auto",
+    }
+    backup = Backup(config)
+    backup.state.mkdir(parents=True, exist_ok=True)
+    backup.env = env
+    print("→ Проверяю доступ к хранилищу")
+    try:
+        code = backup.restic("cat", "config", capture_output=True, timeout=120).returncode
+    except subprocess.TimeoutExpired:
+        code = 1
+    if code == 12:
+        raise SystemExit("✖ В bucket уже есть копия с другим паролем. Ничего не записано.\n"
+                         "  Повтори с паролем от неё: sudo vps-dev-backup setup --existing")
+    if code == 10 and existing:
+        raise SystemExit("✖ В этом bucket копии нет. Ничего не записано.")
+    if code not in (0, 10):
+        raise SystemExit(f"✖ Хранилище не пустило. Проверь ключ, Account ID и имя bucket «{config['bucket']}». "
+                         "Ничего не записано.")
+    # Файл — раньше хранилища: пароль не потеряется, если init успел, а запись нет.
+    write_private(config["env_file"], "".join(f"{k}={v}\n" for k, v in env.items()))
+    try:
+        backup.open_repository(create=True)
+    except Fail as error:
+        raise SystemExit(f"✖ {error}. Повтори команду.") from None
+    print("✔ Доступ есть, ключи записаны")
+    if existing:
+        # Копия пустой новой машины стала бы последней и мешала бы восстановлению.
+        print("Восстанови данные (README, «Восстановить»), затем включи расписание:\n"
+              "  sudo vps-dev-backup enable")
+        return 0
+    enable(config)
+    print("\nТеперь сохрани пароль restic в менеджер паролей — без него копию не открыть:\n"
+          "  sudo vps-dev-backup show-password")
+    return 0
+
+
+def enable(config):
+    if missing_keys(read_env(config["env_file"])):
+        raise SystemExit("✖ Сначала ключи: sudo vps-dev-backup setup")
+    pathlib.Path(config["state_dir"], "enabled").touch()
+    subprocess.run(["systemctl", "enable", "--now", "vps-dev-backup.timer"], check=True)
+    subprocess.run(["systemctl", "start", "--no-block", "vps-dev-backup.service"], check=True)
+    print("✔ Расписание включено, копия уже идёт")
+    return 0
+
+
+def show_password(config):
+    mark = pathlib.Path(config["state_dir"], "password-shown")
+    password = read_env(config["env_file"]).get("RESTIC_PASSWORD")
+    if not password:
+        raise SystemExit("✖ Пароля ещё нет: сначала sudo vps-dev-backup setup")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise SystemExit("✖ Только в терминале: вывод не должен попасть в журнал")
+    if mark.exists():
+        raise SystemExit(f"✖ Пароль уже показывали. Он лежит в {config['env_file']}; "
+                         f"показать ещё раз — удали {mark}")
+    print(f"\n  {password}\n")
+    input("Сохрани в менеджер паролей и нажми Enter — экран очистится. ")
+    print("\033[H\033[2J\033[3J", end="", flush=True)
+    mark.touch()
+    print("✔ Готово")
+    return 0
+
+
+def restore(config, path, target, snapshot):
+    """Только в отдельный каталог: поверх живых данных не пишем никогда."""
+    backup = Backup(config)
+    if missing_keys(backup.env):
+        raise SystemExit("✖ Нет ключей хранилища: sudo vps-dev-backup setup --existing")
+    target = pathlib.Path(target or f"/var/tmp/vps-dev-restore-{time.strftime('%Y%m%d-%H%M%S')}")
+    if target.exists() and any(target.iterdir()):
+        raise SystemExit(f"✖ {target} не пуст")
+    target.mkdir(parents=True, exist_ok=True)
+    target.chmod(0o700)
+    if path in ("postgres", "git"):
+        steps = [(f"{snapshot}:{backup.work}/{path}", [])]
+    else:
+        path = os.path.normpath(os.path.join("/", path))
+        include = ["--include", escape(path)]
+        # Второй проход кладёт поверх согласованные копии баз и файлы вне git.
+        steps = [(snapshot, include), (f"{snapshot}:{backup.work}/tree", include)]
+    for source, options in steps:
+        result = backup.restic("restore", source, "--target", str(target), "--host", config["host"], "--tag", TAG,
+                               *options, stdout=subprocess.DEVNULL)
+        if result.returncode:
+            raise SystemExit(f"✖ restic restore не прошёл, в {target} неполные данные")
+    if not any(p.is_file() for p in target.rglob("*")):
+        raise SystemExit("✖ В копии такого пути нет. Файлы репозиториев — в bundle: vps-dev-backup restore git")
+    print(f"✔ Восстановлено в {target}")
+    return 0
+
+
+def copy_sqlite_child(source, target):
+    """Одна читающая транзакция на всю копию: пишущие в WAL не ждут и её не сбивают."""
+    uri = pathlib.Path(source).as_uri()
+    reader = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=60)
+    writer = sqlite3.connect(target)
+    reader.backup(writer, pages=-1)
+    writer.close()
+    reader.close()
+    check = sqlite3.connect(f"{pathlib.Path(target).as_uri()}?immutable=1", uri=True)
+    verdict = check.execute("pragma quick_check(1)").fetchone()[0]
+    check.close()
+    if verdict != "ok":
+        raise SystemExit("копия не прошла quick_check")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="vps-dev-backup", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "plan", "configured", "after-service", "show-password", "enable"):
+        commands.add_parser(name)
+    commands.add_parser("setup").add_argument("--existing", action="store_true")
+    commands.add_parser("restic").add_argument("args", nargs=argparse.REMAINDER)
+    child = commands.add_parser("_sqlite")
+    child.add_argument("source")
+    child.add_argument("target")
+    back = commands.add_parser("restore")
+    back.add_argument("path")
+    back.add_argument("--to")
+    back.add_argument("--snapshot", default="latest")
+    args = parser.parse_args()
+
+    if args.command == "_sqlite":
+        return copy_sqlite_child(args.source, args.target)
+    config = json.loads(pathlib.Path(CONFIG).read_text(encoding="utf-8"))
+    os.umask(0o077)
+    match args.command:
+        case "run":
+            return run(config)
+        case "plan":
+            return plan(config)
+        case "configured":
+            return 1 if missing_keys(read_env(config["env_file"])) else 0
+        case "after-service":
+            return after_service(config)
+        case "setup":
+            return setup(config, args.existing)
+        case "enable":
+            return enable(config)
+        case "show-password":
+            return show_password(config)
+        case "restore":
+            return restore(config, args.path, args.to, args.snapshot)
+        case "restic":
+            return Backup(config).restic(*args.args).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

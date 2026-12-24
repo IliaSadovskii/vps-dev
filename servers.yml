@@ -43,6 +43,32 @@ all:
             browser_tabs_sweep: false  # только таймер, без второго браузера
             updates: false
           bookmarks_state_dir: /var/lib/vps-dev/bookmarks-dev-fsn1-3
+          # Ночная копия (roles/backup): своё у этой машины.
+          # Фото проектов: тома хранилищ, у которых нет другой копии.
+          backup_volumes:
+            - /var/lib/docker/volumes/restway-menu_storage/_data
+            - /var/lib/docker/volumes/restway_storage/_data
+          backup_postgres_required_projects: [restway-menu, restway]
+          # Контур Listate копирует себя сам, в свой bucket.
+          backup_postgres_exclude_projects: ["listate-contour*"]
+          # Базы замеров и прогонов импорта создаются заново.
+          backup_postgres_exclude_databases: "(^|_)test(_|$)|_volume$"
+          backup_exclude_host:
+            # Остатки переезда.
+            - /home/dev/.paseo-migration-check
+            - /home/dev/.paseo-pilot-pre-*
+            - /home/dev/containers-before-*
+            - /home/dev/polymarket-backup-*
+            - /home/dev/polymarket-enable-*
+            - /home/dev/rules-restore-backup
+            - /home/dev/test-bar-backup
+            - /home/dev/serve-before-*
+            - /home/dev/so-starogo
+            - /home/dev/.local/share/.polymarket-cutover.*
+            # Старые ручные дампы контура Listate.
+            - /home/dev/backups/listate-contour-*
+            - /projects/.backups/*.dump
+            - /projects/.stands/pered-uborkoy-*
           dev_migrated_volume:
             device: /dev/disk/by-id/scsi-0HC_Volume_107965345
             mountpoint: /mnt/HC_Volume_107676745

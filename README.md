@@ -691,6 +691,115 @@ Ansible запускается в контейнере: на ноутбук ни
 
 </details>
 
+## Резервная копия
+
+Каждую ночь в 01:15 UTC данные машины шифруются на ней самой и уходят в
+Cloudflare R2. Хранятся 7 дневных, 4 недельных и 6 месячных копий, раз в
+неделю хранилище проверяется. Сбой, пропущенная ночь и резко уменьшившаяся
+копия приходят уведомлением в ntfy.
+
+| Копируется | Не копируется |
+|---|---|
+| домашний каталог `dev`: Paseo, `~/.claude`, `~/.codex`, автопамять, ключи и входы агентов | кэши, пакеты, `node_modules`, `vendor`, снимки оболочки, модели речи Paseo |
+| `/projects`: файлы вне git, `.env` и локальные настройки до 5 МБ | вывод сборок и тестов |
+| каждый репозиторий: коммиты вне основной ветки, все stash, незакоммиченное | история основной ветки: она на GitHub |
+| базы: sqlite — согласованной копией, запущенные Postgres — дампом | остановленные базы, тестовые базы, образы и тома Docker |
+| `/etc`, crontab, `versions.yml`, реестр портов, закладки | журналы и история мониторинга |
+
+Исключения и свои тома — `backup_*` в `servers.yml`, умолчания —
+`ansible/roles/backup/defaults/main.yml`.
+
+### Включить
+
+Нужен один раз, после `apply`. Без ключей роль ставит файлы и расписание не
+включает.
+
+1. В [Cloudflare](https://dash.cloudflare.com) открой **R2 Object Storage**
+   (при первом входе попросит привязать карту) → **Create bucket**. Имя —
+   `<имя машины>-backup`, для `dev-fsn1-3` это `dev-fsn1-3-backup`. Location —
+   **Automatic**, без юрисдикции, класс — **Standard**. Bucket оставь закрытым.
+2. **R2 Object Storage → Overview**, в блоке **Account Details** у **API Tokens**
+   нажми **Manage** → **Create Account API token**.
+3. Permissions — **Object Read & Write**. Область — только этот bucket
+   (**Apply to specific buckets only**). Срок действия (TTL) — **Forever**.
+   Создай ключ и не закрывай страницу: секрет показывают один раз.
+4. На машине выполни команду. Она спросит Account ID (он в том же блоке
+   **Account Details**), Access Key ID и Secret Access Key; ввод не
+   показывается. Затем проверит доступ, создаст пароль restic, включит
+   расписание и запустит первую копию:
+
+   ```bash
+   sudo vps-dev-backup setup
+   ```
+
+5. Сохрани пароль restic в менеджер паролей. **Без него копию не открыть**, а
+   на сервере он пропадёт вместе с сервером. Команда показывает его один раз:
+
+   ```bash
+   sudo vps-dev-backup show-password
+   ```
+
+Ход копии — `journalctl -fu vps-dev-backup`, список копий —
+`sudo vps-dev-backup restic snapshots`.
+
+### Восстановить
+
+Всё восстанавливается в отдельный каталог `/var/tmp/vps-dev-restore-…`,
+живые данные команда не трогает. Копия прошлой ночи — `--snapshot ID` из
+списка копий, другой каталог — `--to`.
+
+**Один файл или каталог:**
+
+```bash
+sudo vps-dev-backup restore /home/dev/.claude/settings.json
+```
+
+**Paseo целиком.** Остановка Paseo обрывает всех агентов: выполняй по SSH, а не
+из чата. `~/.paseo` может быть точкой монтирования, поэтому меняй содержимое,
+а не сам каталог.
+
+```bash
+sudo vps-dev-backup restore /home/dev/.paseo --to /var/tmp/paseo-back
+sudo systemctl stop paseo
+sudo rsync -a ~/.paseo/ ~/paseo-before/                     # прежнее — в сторону
+sudo rm -f ~/.paseo/paseo.db ~/.paseo/paseo.db-wal ~/.paseo/paseo.db-shm
+sudo rsync -a /var/tmp/paseo-back/home/dev/.paseo/ ~/.paseo/
+sudo systemctl start paseo
+```
+
+**База проекта.** Останови приложение проекта, чтобы оно не писало в базу.
+
+```bash
+sudo vps-dev-backup restore postgres --to /var/tmp/pg-back
+sudo ls /var/tmp/pg-back                                    # <проект>-<служба>/<база>.dump
+sudo cat /var/tmp/pg-back/ПРОЕКТ-db/БАЗА.dump | docker exec -i КОНТЕЙНЕР \
+  pg_restore -U ПОЛЬЗОВАТЕЛЬ -d БАЗА --clean --if-exists --single-transaction
+```
+
+**Репозиторий**: клонируй с GitHub и добавь из копии то, чего там нет.
+
+```bash
+sudo vps-dev-backup restore git --to /var/tmp/git-back
+sudo chown -R dev: /var/tmp/git-back
+git fetch /var/tmp/git-back/ИМЯ/repo.bundle 'refs/*:refs/backup/*'
+git for-each-ref refs/backup    # heads — ветки, stashes, worktrees/*/changes — незакоммиченное
+```
+
+Файла `repo.bundle` нет — в репозитории не было ничего сверх основной ветки.
+Если у репозитория не было сервера, в bundle вся история.
+
+**Новая машина:**
+
+1. Заведи её по разделу «Установка» под прежним именем: по нему ищутся копии и
+   bucket.
+2. `sudo vps-dev-backup setup --existing` — те же три значения и пароль restic
+   из менеджера паролей. Ключ потерян — создай новый на тот же bucket.
+3. Верни `/home/dev`, `/projects` и нужное из `/etc` командами `restore` и
+   `rsync -a`, затем репозитории и базы, как выше.
+4. `sudo vps-dev-backup enable` — включить расписание. Успей до ближайшего
+   `apply`: он включит его сам, и последней копией станет ещё пустая машина.
+   Прежние останутся, их выбирает `--snapshot ID`.
+
 ## Как устроено
 
 ```
