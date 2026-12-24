@@ -35,6 +35,7 @@ EOF
 chmod +x "$tmp/restic"
 
 mkdir -p "$tmp/bin" "$tmp/home/app" "$tmp/projects" "$tmp/state"
+chmod 750 "$tmp/home/app"
 cat > "$tmp/bin/docker" <<EOF
 #!/bin/sh
 [ ! -f "$tmp/docker-broken" ]
@@ -152,6 +153,7 @@ assert db.execute("pragma integrity_check").fetchone()[0] == "ok"
 a, b = (db.execute(f"select count(*), sum(n) from {t}").fetchone() for t in "ab")
 assert a == b and a[0] >= int(sys.argv[2]) > 0, (a, b, sys.argv[2])
 EOF
+[ "$(stat -c %a "$tmp/back$tmp/home/app")" = 750 ] || fail "права каталога базы не вернулись"
 [ ! -e "$tmp/sent" ] || fail "удачная копия прислала уведомление"
 [ "$bad" -eq 0 ] && echo "  ✔ база sqlite под записью восстанавливается целой"
 

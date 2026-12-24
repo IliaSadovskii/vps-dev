@@ -48,6 +48,7 @@ KEYS = ("RESTIC_REPOSITORY", "RESTIC_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET
 TAG = "vps-dev-backup"
 SQLITE_MAGIC = b"SQLite format 3\0"
 SQLITE_TAILS = ("-wal", "-shm", "-journal")
+POSTGRES_IMAGE = re.compile(r"(^|/)(postgres|postgis|pgvector)[^/]*$")
 GIB = 1 << 30
 
 
@@ -103,6 +104,11 @@ def as_user(uid, gid):
     return {"user": uid, "group": gid, "extra_groups": []}
 
 
+def give(path, info):
+    if os.geteuid() == 0:
+        os.chown(path, info.st_uid, info.st_gid)
+
+
 def matcher(patterns):
     """Как у restic: «/a/b» — от корня, «a/b» — конец пути в любом месте; * не переходит через /.
     Обход идёт сверху и в исключённое не заходит, поэтому хватает сравнения с концом."""
@@ -127,6 +133,7 @@ class Backup:
         self.match_ignored = matcher([*config["exclude_in_repos"], *config["exclude_ignored"]])
         self.problems = {}   # что не удалось → сколько раз
         self.sizes = {}      # часть копии → байт
+        self.stopped = False  # вместо дампа взят том: размер базы не сравнить
         self.repos = {}      # общий каталог git → каталог, где нашли
         self.sqlite = []     # (путь, размер)
         self.skip = []       # полные пути, которые restic не читает с места
@@ -263,7 +270,7 @@ class Backup:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", common.removesuffix("/.git").strip("/"))
         place = self.work / "git" / name
         place.mkdir(parents=True)
-        os.chown(place, owner.st_uid, owner.st_gid)
+        give(place, owner)
         temp = place / "tmp.git"
         try:
             self.fill_bundle(common, place, temp)
@@ -332,7 +339,7 @@ class Backup:
         if os.path.exists(real):
             shutil.copyfile(real, index)
             owner = os.stat(path)
-            os.chown(index, owner.st_uid, owner.st_gid)
+            give(index, owner)
         env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(temp / "objects"),
                "GIT_ALTERNATE_OBJECT_DIRECTORIES": f"{common}/objects",
                # Дата одна и та же: без правок bundle каждую ночь совпадает байт в байт.
@@ -393,21 +400,30 @@ class Backup:
                 return
             target = self.tree(path)
             shutil.copy2(path, target, follow_symlinks=False)
-            os.chown(target, info.st_uid, info.st_gid)
+            give(target, info)
         except FileNotFoundError:
             pass
 
     def tree(self, path):
-        target = self.work / "tree" / path.lstrip("/")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        return target
+        """Место файла в tree/. Каталоги — с владельцем и правами настоящих: при
+        восстановлении tree/ ложится поверх и передал бы им свои."""
+        place, real = self.work / "tree", pathlib.Path("/")
+        *folders, name = path.strip("/").split("/")
+        for folder in folders:
+            place, real = place / folder, real / folder
+            if not place.exists():
+                info = real.stat()
+                place.mkdir()
+                give(place, info)
+                place.chmod(info.st_mode & 0o7777)
+        return place / name
 
     # --- sqlite -----------------------------------------------------------
 
     def copy_sqlite(self, path):
         info = os.stat(path)
         with tempfile.TemporaryDirectory(dir=self.work, prefix="sqlite-") as temp:
-            os.chown(temp, info.st_uid, info.st_gid)
+            give(temp, info)
             copy = f"{temp}/copy"
             result = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "_sqlite", path, copy],
                                     capture_output=True, text=True, check=False,
@@ -437,7 +453,7 @@ class Backup:
             return found
         for line in listed.decode().splitlines():
             container, image, name, project, service = line.split("\t")
-            if not re.search(r"(^|/)(postgres|postgis|pgvector)[^/]*$", image):
+            if not POSTGRES_IMAGE.search(image):
                 continue
             if any(fnmatch.fnmatchcase(project or name, mask) for mask in self.c["postgres_exclude_projects"]):
                 continue
@@ -481,7 +497,33 @@ class Backup:
                 break
             time.sleep(self.c["postgres_retry_seconds"])
         for name in missing:
-            self.problem("базы проектов", f"{name}: база не запущена")
+            if not self.copy_stopped(name):
+                self.problem("базы проектов", f"{name}: база не запущена и не остановлена чисто")
+
+    def copy_stopped(self, project):
+        """Обязательная база остановлена штатно: её каталог на диске целый, берём его."""
+        try:
+            listed = self.docker("ps", "-a", "--filter", f"label=com.docker.compose.project={project}",
+                                 "--format", '{{.ID}}\t{{.Image}}\t{{.Label "com.docker.compose.service"}}')
+            rows = [line.split("\t") for line in listed.decode().splitlines()]
+            rows = [(container, service) for container, image, service in rows if POSTGRES_IMAGE.search(image)]
+            for container, service in rows:
+                mounts = self.docker("inspect", "-f", "{{range .Mounts}}{{.Destination}}\t{{.Source}}\n{{end}}",
+                                     container).decode().splitlines()
+                source = next(line.split("\t")[1] for line in mounts if line.startswith("/var/lib/postgresql"))
+                if self.running(container) or any(pathlib.Path(source).rglob("postmaster.pid")):
+                    return False
+                place = self.work / "postgres" / f"{project}-{service}" / "volume"
+                place.parent.mkdir(parents=True)
+                subprocess.run(["cp", "-a", source, str(place)], check=True)
+                if self.running(container):  # подняли, пока копировали
+                    shutil.rmtree(place)
+                    return False
+                self.stopped = True
+                log(f"· {project}: база остановлена, копирую её том")
+            return bool(rows)
+        except (subprocess.CalledProcessError, StopIteration):
+            return False
 
     def dump_postgres(self, label, container, user, databases):
         place = self.work / "postgres" / label
@@ -612,6 +654,8 @@ class Backup:
             before = json.loads(file.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             before = {}
+        if self.stopped:
+            self.sizes["postgres"] = before.get("postgres", 0)
         for name, size in self.sizes.items():
             was = before.get(name, 0)
             if size < was * self.c["min_size_ratio"] and was - size > self.c["min_size_drop_mb"] << 20:
