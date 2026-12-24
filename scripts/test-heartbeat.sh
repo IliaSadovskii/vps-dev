@@ -77,6 +77,9 @@ beat 0 "копия удалась"
 touch -d '31 hours ago' "$tmp/backup/last-success"
 beat 1 "ночь пропущена"
 beat 0 "повтор про пропущенную ночь"
+rm "$tmp/state/backup"
+touch -d 'next month' "$tmp/backup/last-success"
+beat 1 "отметка из будущего — не удача"
 
 [ "$bad" -eq 0 ] || exit 1
 echo "  ✔ том с данными: порог 15%, повтор раз в шесть часов, корень — как прежде; пропуск копии виден"

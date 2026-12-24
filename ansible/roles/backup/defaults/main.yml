@@ -15,6 +15,8 @@ backup_restic_path: "/usr/local/lib/vps-dev/restic-{{ backup_restic_version }}"
 
 # Так же называется bucket в Cloudflare. Одна машина — один bucket и ключ.
 backup_bucket: "{{ inventory_hostname }}-backup"
+# {account} подставляет setup.
+backup_repository: "s3:https://{account}.r2.cloudflarestorage.com/{bucket}"
 
 backup_state_dir: /var/lib/vps-dev/backup
 backup_env_file: /etc/vps-dev/backup.env
@@ -28,6 +30,8 @@ backup_keep:
   daily: 7
   weekly: 4
   monthly: 6
+# Снимок ночи со сбоем: в сроки выше не входит, хороших не вытесняет.
+backup_keep_failed_days: 7
 
 # Содержимое хранилища перечитывается по частям, по одной в неделю.
 backup_check_parts: 10
@@ -35,8 +39,9 @@ backup_check_parts: 10
 # Столько должно остаться на диске сверх временных файлов.
 backup_reserve_gb: 5
 
-# «Копия слишком маленькая»: часть копии стала меньше доли от прошлой ночи
-# и при этом потеряла больше стольких мегабайт.
+# «Копия слишком маленькая»: часть копии стала меньше доли от прошлой удачной
+# ночи и потеряла больше стольких мегабайт. Базы обязательных проектов
+# сравниваются каждая отдельно и только по доле.
 backup_min_size_ratio: 0.5
 backup_min_size_drop_mb: 5
 backup_min_total_mb: 10
@@ -138,15 +143,16 @@ backup_exclude_ignored:
   - public/css
   - public/fonts
   - "*.log"
-# Файлы вне git крупнее — почти всегда выгрузки и артефакты, не настройки.
-backup_ignored_max_mb: 5
+# Файлы вне git крупнее не копируются; какие именно — в журнале с размером.
+backup_ignored_max_mb: 500
 
-# Дампом — каждая запущенная база Postgres, кроме этих проектов (маски имён
-# Compose) и баз (выражение). Новый проект попадает в копию сам.
+# Каждая база Postgres: запущенная — дампом, остановленная — томом. Кроме этих
+# проектов (маски имён Compose и томов) и баз (выражение, только для дампов).
+# Новый проект попадает в копию сам. Прочие тома не копируются, их список —
+# в журнале.
 backup_postgres_exclude_projects: []
 backup_postgres_exclude_databases: "(^|_)test(_|$)"
-# Эти обязаны попасть в копию. Остановленная штатно копируется томом, не
-# нашлась совсем — копия считается неудачной.
+# Без баз этих проектов копия неудачная; размер каждой сверяется отдельно.
 backup_postgres_required_projects: []
 # Стенд могли пересоздавать в эту минуту: через столько секунд ищем ещё раз.
 backup_postgres_retry_seconds: 60

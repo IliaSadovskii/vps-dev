@@ -698,18 +698,20 @@ Ansible запускается в контейнере: на ноутбук ни
 Каждую ночь в 01:15 UTC данные машины шифруются на ней самой и уходят в
 Cloudflare R2. Хранятся 7 дневных, 4 недельных и 6 месячных копий, раз в
 неделю хранилище проверяется. Сбой, пропущенная ночь и резко уменьшившаяся
-копия приходят уведомлением в ntfy.
+копия приходят уведомлением в ntfy. Снимок неудачной ночи хранится отдельно
+7 дней: он не вытесняет хорошие, и `restore` сам его не берёт.
 
 | Копируется | Не копируется |
 |---|---|
 | домашний каталог `dev`: Paseo, `~/.claude`, `~/.codex`, автопамять, ключи и входы агентов | кэши, пакеты, `node_modules`, `vendor`, снимки оболочки, модели речи Paseo |
-| `/projects`: файлы вне git, `.env` и локальные настройки до 5 МБ | вывод сборок и тестов |
+| `/projects`: файлы вне git, `.env` и локальные настройки | вывод сборок и тестов, файлы вне git больше 500 МБ |
 | каждый репозиторий: коммиты вне основной ветки, все stash, незакоммиченное | история основной ветки: она на GitHub |
-| базы: sqlite — согласованной копией, запущенные Postgres — дампом | остановленные базы, кроме обязательных; тестовые базы, образы и тома Docker |
+| базы: sqlite — согласованной копией, Postgres — дампом, остановленный — томом; тома с фото из `servers.yml` | тестовые базы, образы и остальные тома Docker |
 | `/etc`, crontab, `versions.yml`, реестр портов, закладки | журналы и история мониторинга |
 
 Исключения и свои тома — `backup_*` в `servers.yml`, умолчания —
-`ansible/roles/backup/defaults/main.yml`.
+`ansible/roles/backup/defaults/main.yml`. Что пропущено из больших файлов и
+томов, каждую ночь написано в журнале: `journalctl -u vps-dev-backup | grep 'не копирую'`.
 
 ### Включить
 
@@ -727,8 +729,9 @@ Cloudflare R2. Хранятся 7 дневных, 4 недельных и 6 ме
    Создай ключ и не закрывай страницу: секрет показывают один раз.
 4. На машине выполни команду. Она спросит Account ID (он в том же блоке
    **Account Details**), Access Key ID и Secret Access Key; ввод не
-   показывается. Затем проверит доступ, создаст пароль restic, включит
-   расписание и запустит первую копию:
+   показывается. Затем проверит bucket, создаст пароль restic и хранилище,
+   включит расписание и запустит первую копию. Хранилище создаёт только эта
+   команда: если bucket однажды окажется пустым, ночью придёт уведомление.
 
    ```bash
    sudo vps-dev-backup setup
@@ -742,7 +745,9 @@ Cloudflare R2. Хранятся 7 дневных, 4 недельных и 6 ме
    ```
 
 Ход копии — `journalctl -fu vps-dev-backup`, список копий —
-`sudo vps-dev-backup restic snapshots`.
+`sudo vps-dev-backup restic snapshots` (метка `vps-dev-backup-failed` —
+неудачные). Пришло «копия слишком маленькая», а данные убраны намеренно, —
+`sudo vps-dev-backup accept`, иначе уведомление будет приходить каждую ночь.
 
 ### Восстановить
 
@@ -770,40 +775,72 @@ sudo systemctl start paseo
 ```
 
 **База проекта.** Останови приложение проекта, чтобы оно не писало в базу.
+Сначала роли: дамп на них ссылается. «already exists» у ролей — не ошибка.
 
 ```bash
 sudo vps-dev-backup restore postgres --to /var/tmp/pg-back
-sudo ls /var/tmp/pg-back                                    # <проект>-<служба>/<база>.dump
-sudo cat /var/tmp/pg-back/ПРОЕКТ-db/БАЗА.dump | docker exec -i КОНТЕЙНЕР \
+sudo find /var/tmp/pg-back -type f                          # <проект>-<служба>/<база>.dump
+cd /var/tmp && sudo cat pg-back/ПРОЕКТ-db/globals.sql |
+  docker exec -i КОНТЕЙНЕР psql -U ПОЛЬЗОВАТЕЛЬ -d postgres
+sudo cat pg-back/ПРОЕКТ-db/БАЗА.dump | docker exec -i КОНТЕЙНЕР \
   pg_restore -U ПОЛЬЗОВАТЕЛЬ -d БАЗА --clean --if-exists --single-transaction
 ```
 
-Вместо дампа лежит `volume/` — база ночью была остановлена, это её том целиком:
-верни содержимое в том Docker, образ нужен той же версии Postgres.
+`globals.sql` возвращает и прежние пароли ролей, они должны совпасть с `.env`
+проекта. Базы ещё нет — создай её: `docker exec КОНТЕЙНЕР createdb -U ПОЛЬЗОВАТЕЛЬ БАЗА`.
 
-**Репозиторий**: клонируй с GitHub и добавь из копии то, чего там нет.
+**Том Docker**: фото проекта или база, остановленная в ночь копии (дампа у неё
+нет). Образ Postgres нужен той же старшей версии. Подними проект один раз,
+чтобы Docker создал том, и останови его.
 
 ```bash
-sudo vps-dev-backup restore git --to /var/tmp/git-back
-sudo chown -R dev: /var/tmp/git-back
-git fetch /var/tmp/git-back/ИМЯ/repo.bundle 'refs/*:refs/backup/*'
-git for-each-ref refs/backup    # heads — ветки, stashes, worktrees/*/changes — незакоммиченное
+sudo vps-dev-backup restore /var/lib/docker/volumes/ТОМ/_data --to /var/tmp/volume-back
+sudo rsync -a --delete /var/tmp/volume-back/var/lib/docker/volumes/ТОМ/_data/ \
+  /var/lib/docker/volumes/ТОМ/_data/
 ```
 
-Файла `repo.bundle` нет — в репозитории не было ничего сверх основной ветки.
-Если у репозитория не было сервера, в bundle вся история.
+**Репозиторий**: клонируй и добавь из копии то, чего нет на сервере git. Адрес и
+прежний путь каждого — в его каталоге.
+
+```bash
+sudo vps-dev-backup restore git --to /var/tmp/git-back && sudo chown -R dev: /var/tmp/git-back
+cd /var/tmp/git-back && for d in */; do
+  echo "$d $(jq -r .repository "$d/info.json") $(git config -f "$d/config" remote.origin.url || echo 'сервера нет')"
+done
+git clone АДРЕС /projects/ИМЯ && cd /projects/ИМЯ
+git fetch /var/tmp/git-back/ИМЯ_В_КОПИИ/repo.bundle 'refs/*:refs/backup/*'
+git for-each-ref refs/backup    # heads — ветки, stashes, worktrees/*/changes — незакоммиченное
+git restore --source refs/backup/worktrees/НОМЕР-ИМЯ/changes -- .     # вернуть правки в рабочую копию
+```
+
+- Сервера нет — вместо `clone` сделай `git init`: в bundle вся история.
+- `repo.bundle` нет — не было ничего сверх основной ветки.
+- Каталога репозитория в копии `git` нет — git его не прочитал, и он скопирован
+  файлами: `sudo vps-dev-backup restore /projects/ИМЯ`.
 
 **Новая машина:**
 
 1. Заведи её по разделу «Установка» под прежним именем: по нему ищутся копии и
-   bucket.
+   bucket. `apply` ставит и restic нужной версии. Без `apply` копию откроет
+   restic 0.19 или новее со [страницы выпусков](https://github.com/restic/restic/releases).
 2. `sudo vps-dev-backup setup --existing` — те же три значения и пароль restic
    из менеджера паролей. Ключ потерян — создай новый на тот же bucket.
-3. Верни `/home/dev`, `/projects` и нужное из `/etc` командами `restore` и
-   `rsync -a`, затем репозитории и базы, как выше.
-4. `sudo vps-dev-backup enable` — включить расписание. Успей до ближайшего
-   `apply`: он включит его сам, и последней копией станет ещё пустая машина.
-   Прежние останутся, их выбирает `--snapshot ID`.
+   Расписание пока не включается. До шага 7 не запускай `apply`: он включит его
+   сам, и последней копией станет полупустая машина (прежние останутся, их
+   выбирает `--snapshot ID`).
+3. Домашний каталог: останови Paseo (`sudo systemctl stop paseo`), затем
+   `sudo vps-dev-backup restore /home/dev --to /var/tmp/home-back` и
+   `sudo rsync -a /var/tmp/home-back/home/dev/ /home/dev/`. Запусти Paseo.
+4. Репозитории: клонируй каждый по прежнему пути, как выше.
+5. Файлы проектов вне git, `.env` в том числе, — после клонирования, поверх:
+   `sudo vps-dev-backup restore /projects --to /var/tmp/projects-back` и
+   `sudo rsync -a /var/tmp/projects-back/projects/ /projects/`.
+6. Системное: `restore /etc` и `restore /var/lib/vps-dev`. Не накатывай целиком,
+   бери нужное: `/etc/vps-dev`, свои службы, `ports/`, `versions.yml`. Crontab:
+   `restore /var/spool/cron/crontabs`, затем
+   `sudo cat …/crontabs/dev | crontab -`.
+   Проекты: подними, верни тома с фото и базы, как выше, и проверь.
+7. `sudo vps-dev-backup enable` — включить расписание.
 
 ## Как устроено
 

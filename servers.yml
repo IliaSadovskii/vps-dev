@@ -50,9 +50,17 @@ all:
           backup_volumes:
             - /var/lib/docker/volumes/restway-menu_storage/_data
             - /var/lib/docker/volumes/restway_storage/_data
+            - /var/lib/docker/volumes/restway-server_storage/_data
           backup_postgres_required_projects: [restway-menu, restway]
           # Контур Listate копирует себя сам, в свой bucket.
-          backup_postgres_exclude_projects: ["listate-contour*"]
+          # Базы погашенных проверочных стендов и замеров создаются заново.
+          backup_postgres_exclude_projects:
+            - listate-contour*
+            - listate-platform*
+            - listate-ci*
+            - listate-dezhurnyy*
+            - listate-podskazka*
+            - zamer-*
           # Базы замеров и прогонов импорта создаются заново.
           backup_postgres_exclude_databases: "(^|_)test(_|$)|_volume$"
           backup_exclude_host:

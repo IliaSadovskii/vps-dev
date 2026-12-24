@@ -50,7 +50,7 @@ fi
 # когда расписание включено (roles/backup), last-success — после удачной ночи.
 backup_dir={{ heartbeat_backup_dir | quote }}
 if [ -f "$backup_dir/enabled" ] && [ -z "$(find "$backup_dir/enabled" "$backup_dir/last-success" \
-    -mmin -{{ (heartbeat_backup_max_age_hours * 60) | int }} 2>/dev/null)" ]; then
+    -mmin -{{ (heartbeat_backup_max_age_hours * 60) | int }} ! -newermt '1 hour' 2>/dev/null)" ]; then
     data_problem backup "удачной резервной копии нет больше {{ heartbeat_backup_max_age_hours }} ч"
 else
     rm -f "$state_dir/backup"
