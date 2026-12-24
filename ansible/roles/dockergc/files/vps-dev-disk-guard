@@ -21,7 +21,9 @@
 #         которая может стоять погашенной сутками;
 #       - ни один работающий контейнер не поднят из неё и не подключает
 #         её томом (полоса контура поднимается из папки платформы, а код
-#         берёт из копии), ни один процесс не стоит в ней рабочим каталогом.
+#         берёт из копии), ни один процесс не стоит в ней рабочим каталогом;
+#         у неприкосновенных проектов (KEEP_PROJECTS, тот же список, что у
+#         уборки Docker) хватает и остановленного контейнера.
 #     Каталог из списка удаляется, когда git подтвердил, что он игнорируется
 #     сам, а не вместе с папкой выше (внутри storage/ имя vendor ничего не
 #     значит), и отслеживаемых файлов в нём нет; внутри нет другого
@@ -50,6 +52,7 @@
 #
 # --dry-run: показать, что удалилось бы, ничего не трогая.
 
+import fnmatch
 import json
 import os
 import pwd
@@ -68,6 +71,7 @@ DATA_FREE_MIN = int(os.environ.get("DISKGUARD_DATA_FREE_MIN_PERCENT", "15"))
 # Включена ли уборка Docker и кэшей: у неё свой выключатель, и сторож без
 # неё не должен запускать её сам.
 DOCKERGC = os.environ.get("DISKGUARD_DOCKERGC", "0") == "1"
+KEEP_PROJECTS = os.environ.get("DOCKERGC_KEEP_PROJECTS", "").split()
 PASEO_DIR = os.environ.get("DISKGUARD_PASEO_DIR", "")
 TMP_DIR = os.environ.get("DISKGUARD_TMP_DIR", "/tmp")
 DEPLOY_USER = os.environ.get("DISKGUARD_DEPLOY_USER", "dev")
@@ -167,13 +171,19 @@ def busy_paths():
     return paths
 
 
-def running_workdirs():
-    ids = checked("docker", "ps", "-q").split()
+def held_workdirs():
+    """Папки работающих контейнеров и любых — у неприкосновенных проектов."""
+    ids = checked("docker", "ps", "-a", "-q").split()
     if not ids:
         return set()
     data = json.loads(checked("docker", "inspect", *ids))
-    dirs = {((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project.working_dir") for c in data}
-    dirs |= {m.get("Source") for c in data for m in c.get("Mounts") or [] if m.get("Type") == "bind"}
+    dirs = set()
+    for c in data:
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        project = labels.get("com.docker.compose.project") or ""
+        if c["State"]["Running"] or any(fnmatch.fnmatchcase(project, p) for p in KEEP_PROJECTS):
+            dirs.add(labels.get("com.docker.compose.project.working_dir"))
+            dirs |= {m.get("Source") for m in c.get("Mounts") or [] if m.get("Type") == "bind"}
     return {os.path.realpath(d) for d in dirs if d}
 
 
@@ -294,7 +304,7 @@ def candidates():
 
 
 def is_busy(path):
-    return any(inside(p, path) for p in busy_paths() | running_workdirs())
+    return any(inside(p, path) for p in busy_paths() | held_workdirs())
 
 
 def clean_copy(path):

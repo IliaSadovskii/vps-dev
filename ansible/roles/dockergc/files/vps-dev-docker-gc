@@ -9,17 +9,19 @@
 # который просто ждёт следующего `docker compose up` того же проекта.
 # Поэтому несколько отдельных правил, каждое — по своему точному признаку:
 #
-#  1. Контейнер осиротевшего проекта: рабочий каталог compose-проекта
-#     (`com.docker.compose.project.working_dir`) физически исчез — это и
-#     есть «worktree задачи снесли». Остановленный контейнер снимается
-#     сразу, без выдержки: раз каталога нет, вернуться к работе с ним
-#     нельзя. Работающий остаётся: папка могла переехать, а служба живая.
-#     Тома контейнера остаются (`rm` без `-v`, см. правило 5).
-#  2. Любой другой остановленный контейнер — раз каталог проекта на месте,
-#     удаление откладывается на `DOCKERGC_EXITED_GRACE_HOURS`: время
-#     заметить неожиданное падение и посмотреть логи, прежде чем контейнер
-#     исчезнет.
-#     Перед любым сносом контейнера его `docker inspect` сохраняется в
+#  1. Проекты из `DOCKERGC_KEEP_PROJECTS` (имена compose-проектов, можно с
+#     `*`) неприкосновенны: их контейнеры, образы с именем и безымянные тома остаются
+#     сколько угодно — и остановленные, и с переименованной папкой, и в
+#     жёстком проходе. Список не задан вовсе — уборка не работает: ручной
+#     запуск мимо службы снёс бы и их. Сети уборка не трогает ни у кого.
+#  2. Любой другой остановленный контейнер снимается, простояв
+#     `DOCKERGC_EXITED_GRACE_HOURS`: время заметить падение и посмотреть
+#     логи. Исчезнувшая папка проекта выдержку не отменяет: папку могли
+#     переименовать. Выдержка считается от остановки, но не раньше запуска
+#     Docker: пока он или машина лежали, остановку никто не видел.
+#     Работающий контейнер остаётся всегда. Тома контейнера остаются (`rm`
+#     без `-v`, см. правило 5).
+#     Перед сносом контейнера его `docker inspect` сохраняется в
 #     inspect/ рядом с журналом (только для root: в окружении бывают
 #     секреты) на `DOCKERGC_INSPECT_KEEP_DAYS` дней. Не сохранился —
 #     контейнер остаётся.
@@ -31,7 +33,8 @@
 #     руками, а шесть версий образа остались лежать на диске.
 #  4. Скачанный образ, вытесненный другой версией того же образа: dozzle
 #     v10 без контейнера, когда работает dozzle v11. Остаётся после каждого
-#     обновления службы со страницы :8072. Плюс висячие слои без имени.
+#     обновления службы со страницы :8072. Плюс образы без имени — у всех
+#     проектов: это прежние сборки, сослаться на них уже нечем.
 #  5. Безымянный том (имя — 64 шестнадцатеричных знака), на который не
 #     смотрит ни один контейнер дольше `DOCKERGC_VOLUME_GRACE_HOURS` подряд:
 #     `docker run` без `--rm`, анонимные тома снятых контейнеров. Это
@@ -51,7 +54,8 @@
 #
 # --hard: жёсткий проход, его зовёт сторож диска (vps-dev-disk-guard), когда
 # диск заполнен выше порога. Весь кэш сборки и все образы без контейнеров,
-# включая скачанные (перекачаются при следующем запуске). Правила для томов
+# включая скачанные (перекачаются при следующем запуске), кроме образов
+# неприкосновенных проектов. Правила для томов
 # и контейнеров в жёстком проходе НЕ строже обычных: данные проектов по
 # заполненности диска не сносятся, только по своим признакам.
 #
@@ -64,6 +68,7 @@
 # чтобы по пустому журналу было видно, что таймер вообще ходит. Те же
 # строки идут в stdout — их пересказывает в уведомлении сторож диска.
 
+import fnmatch
 import json
 import os
 import re
@@ -72,7 +77,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-EXITED_GRACE_H = float(os.environ.get("DOCKERGC_EXITED_GRACE_HOURS", "24"))
+EXITED_GRACE_H = float(os.environ.get("DOCKERGC_EXITED_GRACE_HOURS", "168"))
 IMAGE_GRACE_H = float(os.environ.get("DOCKERGC_IMAGE_GRACE_HOURS", "72"))
 VOLUME_GRACE_H = float(os.environ.get("DOCKERGC_VOLUME_GRACE_HOURS", "24"))
 BUILDCACHE_MAX_AGE_H = float(os.environ.get("DOCKERGC_BUILDCACHE_MAX_AGE_HOURS", "168"))
@@ -81,6 +86,9 @@ LOG_FILE = os.environ.get("DOCKERGC_LOG_FILE", "/var/lib/vps-dev/dockergc/docker
 SEEN_FILE = os.path.join(os.path.dirname(LOG_FILE), "volumes-seen.json")
 INSPECT_DIR = os.path.join(os.path.dirname(LOG_FILE), "inspect")
 INSPECT_KEEP_DAYS = float(os.environ.get("DOCKERGC_INSPECT_KEEP_DAYS", "30"))
+KEEP_PROJECTS = os.environ.get("DOCKERGC_KEEP_PROJECTS", "").split()
+# Docker пишет этот файл при запуске: его время — когда движок поднялся.
+PID_FILE = os.environ.get("DOCKERGC_PID_FILE", "/run/docker.pid")
 STOPPED = ("exited", "created", "dead")
 KEEP_LABEL = "vps-dev.keep"
 # --dry-run (или DOCKERGC_DRY_RUN=1): показать, что снесётся, ничего не
@@ -137,6 +145,35 @@ def age_hours(iso_stamp):
 
 def labels_of(obj):
     return (obj.get("Config", {}).get("Labels") if "Config" in obj else obj.get("Labels")) or {}
+
+
+def kept(project):
+    return bool(project) and any(fnmatch.fnmatchcase(project, p) for p in KEEP_PROJECTS)
+
+
+def image_kept(img):
+    """Образ с именем у неприкосновенного проекта: по метке сборки или по имени.
+    Имя смотрим отдельно: один образ бывает у нескольких проектов, а метка
+    называет только собравший (restway-server-browser собран в restway)."""
+    if not img.get("RepoTags"):
+        return False
+    labels = labels_of(img)
+    service = labels.get("com.docker.compose.service")
+    names = [t.rsplit(":", 1)[0] for t in img["RepoTags"]]
+    return kept(labels.get("com.docker.compose.project")) or any(
+        service and n.endswith("-" + service) and kept(n[:-len(service) - 1]) for n in names)
+
+
+def stopped_hours(c):
+    """Сколько часов контейнер стоит на виду; None — неизвестно."""
+    hours = age_hours(c.get("State", {}).get("FinishedAt"))
+    if hours is None:
+        hours = age_hours(c.get("Created"))  # создан, но не запускался
+    try:
+        engine = (time.time() - os.stat(PID_FILE).st_mtime) / 3600
+    except OSError:
+        return None
+    return None if hours is None else min(hours, engine)
 
 
 def volume_size(vol):
@@ -213,6 +250,11 @@ def remove_container(c, report):
     return res.returncode == 0
 
 
+def remove_image(img):
+    """По именам: образ с несколькими именами по номеру Docker не снимает."""
+    return mutate("rmi", *(img.get("RepoTags") or [img["Id"]])).returncode == 0
+
+
 def reclaimed_total(res):
     for line in res.stdout.splitlines():
         if "Total" in line and ":" in line:
@@ -223,48 +265,37 @@ def reclaimed_total(res):
 
 
 def main():
+    if "DOCKERGC_KEEP_PROJECTS" not in os.environ:
+        sys.exit("Не задан DOCKERGC_KEEP_PROJECTS — список неприкосновенных проектов. "
+                 "Запускай службой: systemctl start dockergc.service")
     report = []
     containers = docker_ps_all()
 
     purge_inspects()
 
-    # 1) Осиротевшие проекты: рабочего каталога compose-проекта уже нет.
+    # 1–2) Остановленные контейнеры — по выдержке, кроме неприкосновенных.
     removed = set()
-    orphan_ids = set()
-    orphan_projects = {}
+    grace_removed = []
+    orphans_alive = []
     for c in containers:
         labels = labels_of(c)
-        workdir = labels.get("com.docker.compose.project.working_dir")
         project = labels.get("com.docker.compose.project")
-        if workdir and project and not os.path.isdir(workdir):
-            orphan_ids.add(c["Id"])
-            info = orphan_projects.setdefault((project, workdir), {"n": 0, "alive": []})
-            if c.get("State", {}).get("Status") not in STOPPED:
-                info["alive"].append(container_name(c))
-            elif remove_container(c, report):
-                removed.add(c["Id"])
-                info["n"] += 1
-
-    for (project, workdir), info in orphan_projects.items():
-        if info["n"]:
-            report.append(f"проект «{project}»: папки {workdir} больше нет — "
-                          f"снято контейнеров {info['n']}, тома оставлены")
-        if info["alive"]:
-            report.append(f"проект «{project}»: папки {workdir} больше нет, но контейнеры "
-                          f"работают — оставлены: {', '.join(info['alive'])}")
-
-    # 2) Остальные остановленные контейнеры — по выдержке.
-    grace_removed = []
-    for c in containers:
-        state = c.get("State", {})
-        if c["Id"] in orphan_ids or state.get("Status") not in STOPPED:
+        workdir = labels.get("com.docker.compose.project.working_dir")
+        if kept(project):
             continue
-        hours = age_hours(state.get("FinishedAt")) or age_hours(c.get("Created"))
+        orphan = f" (папки {workdir} больше нет)" if project and workdir and not os.path.isdir(workdir) else ""
+        if c.get("State", {}).get("Status") not in STOPPED:
+            if orphan:
+                orphans_alive.append(container_name(c) + orphan)
+            continue
+        hours = stopped_hours(c)
         if hours is not None and hours >= EXITED_GRACE_H and remove_container(c, report):
             removed.add(c["Id"])
-            grace_removed.append(container_name(c))
+            grace_removed.append(container_name(c) + orphan)
     if grace_removed:
-        report.append(f"остановленные контейнеры старше {EXITED_GRACE_H:.0f} ч: {', '.join(grace_removed)}")
+        report.append(f"остановленные контейнеры старше {EXITED_GRACE_H:.0f} ч, тома оставлены: {', '.join(grace_removed)}")
+    if orphans_alive:
+        report.append(f"работают без папки проекта, оставлены: {', '.join(orphans_alive)}")
 
     # Что осталось после правил 1–2: на эти образы и тома ещё смотрят.
     remaining = [c for c in containers if c["Id"] not in removed]
@@ -283,34 +314,35 @@ def main():
             for t in img.get("RepoTags") or []:
                 repo = t.rsplit(":", 1)[0]
                 used_repos[repo] = min(used_repos.get(repo, img.get("Created", "")), img.get("Created", ""))
-    image_removed = []
-    superseded = []
-    if HARD:
-        res = mutate("image", "prune", "-af")
-        total = reclaimed_total(res)
-        report.append("жёсткий проход: все образы без контейнеров" + (f", освобождено {total}" if total else ""))
-    else:
-        for img in images:
-            iid = img["Id"]
-            if iid in used_images:
-                continue
-            tags = img.get("RepoTags") or []
-            hours = age_hours((img.get("Metadata") or {}).get("LastTagTime")) or age_hours(img.get("Created"))
-            if hours is None or hours < IMAGE_GRACE_H:
-                continue
-            if "com.docker.compose.project" in labels_of(img):
-                if mutate("rmi", iid).returncode == 0:
-                    image_removed.extend(tags or [iid[:19]])
-            elif tags and all(img.get("Created", "") < used_repos.get(t.rsplit(":", 1)[0], "") for t in tags):
-                if mutate("rmi", iid).returncode == 0:
-                    superseded.extend(tags)
-        if image_removed:
-            report.append(f"образы проектов без контейнеров старше {IMAGE_GRACE_H:.0f} ч: {', '.join(image_removed)}")
-        if superseded:
-            report.append(f"образы, вытесненные новой версией: {', '.join(superseded)}")
-        total = reclaimed_total(mutate("image", "prune", "-f"))
-        if total:
-            report.append(f"висячие слои без имени: освобождено {total}")
+    spare = [img for img in images if img["Id"] not in used_images and not image_kept(img)]
+    image_removed, superseded, hard_removed = [], [], []
+    dangling = 0
+    for img in spare:
+        tags = img.get("RepoTags") or []
+        if HARD:
+            if remove_image(img):
+                hard_removed.extend(tags or [img["Id"][7:19]])
+            continue
+        if not tags:
+            dangling += remove_image(img)
+            continue
+        hours = age_hours((img.get("Metadata") or {}).get("LastTagTime")) or age_hours(img.get("Created"))
+        if hours is None or hours < IMAGE_GRACE_H:
+            continue
+        if "com.docker.compose.project" in labels_of(img):
+            if remove_image(img):
+                image_removed.extend(tags)
+        elif all(img.get("Created", "") < used_repos.get(t.rsplit(":", 1)[0], "") for t in tags):
+            if remove_image(img):
+                superseded.extend(tags)
+    if hard_removed:
+        report.append(f"жёсткий проход, образы без контейнеров: {', '.join(hard_removed)}")
+    if image_removed:
+        report.append(f"образы проектов без контейнеров старше {IMAGE_GRACE_H:.0f} ч: {', '.join(image_removed)}")
+    if superseded:
+        report.append(f"образы, вытесненные новой версией: {', '.join(superseded)}")
+    if dangling:
+        report.append(f"образы без имени: {dangling}")
 
     # 5) Безымянные тома без контейнеров — по своей выдержке, с учётом в volumes-seen.json.
     seen = load_json(SEEN_FILE)
@@ -322,7 +354,7 @@ def main():
         labels = vol.get("Labels") or {}
         if not ANON_VOLUME.match(name):
             continue  # именованный — никогда
-        if name in used_volumes or KEEP_LABEL in labels:
+        if name in used_volumes or KEEP_LABEL in labels or kept(labels.get("com.docker.compose.project")):
             continue
         first = seen.get(name, now)
         still_seen[name] = first
