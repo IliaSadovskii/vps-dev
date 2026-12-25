@@ -144,7 +144,7 @@ echo "→ Проверяю, что сторож диска удаляет в б�
 "${ROOT_DIR}/scripts/test-disk-guard.sh"
 
 echo ""
-echo "→ Проверяю, как часто heartbeat напоминает о томе с данными"
+echo "→ Проверяю, как часто heartbeat повторяет уведомления"
 "${ROOT_DIR}/scripts/test-heartbeat.sh"
 
 echo ""
