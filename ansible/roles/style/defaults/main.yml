@@ -177,7 +177,9 @@ style_paseo_worktrees_root: "{{ diskguard_paseo_dir | default('/projects/.stands
 # приклеивается строкой в конец промпта этой роли у этого провайдера и
 # только у него; в work/executor.md не попадает. Исполнитель Codex уводил
 # проверки в фон и опрашивал журнал раз в 15–25 секунд (разбор сессий
-# 2026-12-08); у Claude ожидание долгих команд устроено иначе.
+# 2026-12-08). Claude о конце фоновой команды узнаёт сам, и Paseo до этого не
+# считает его закончившим (hasPendingWakeup); у прочих в Paseo 0.22 такого нет,
+# поэтому им передний план велит и сам executor.md.
 style_paseo_provider_settings:
   claude:
     modeId: "{{ style_paseo_mode }}"
