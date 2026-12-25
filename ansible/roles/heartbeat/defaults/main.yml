@@ -24,12 +24,19 @@ heartbeat_interval: "5min"
 # перестанет запускаться.
 heartbeat_disk_free_min_percent: 10
 
-# Тома с данными помимо корня: свой порог и проверка, что смонтированы. О
-# корне heartbeat напоминает каждый проход, о томе — раз в столько часов.
+# Как часто повторять, пока беда длится. О новой беде — сразу.
+heartbeat_repeat_hours: 1
+
+# Тома с данными помимо корня: свой порог и проверка, что смонтированы.
+# О томе и ночной копии напоминаем реже: быстро их не починить.
 heartbeat_data_free_min_percent: 15
 heartbeat_data_repeat_hours: 6
 heartbeat_state_dir: /var/lib/vps-dev/heartbeat
 heartbeat_data_mounts: "{{ [dev_migrated_volume.mountpoint] if dev_migrated_volume is defined else [] }}"
+
+# Обновления ждут перезагрузки — не беда: спокойное сообщение раз в трое суток.
+heartbeat_reboot_file: /var/run/reboot-required
+heartbeat_reboot_repeat_hours: 72
 
 # Ночная копия (roles/backup): столько часов без удачной — беда. Сутки между
 # запусками плюс запас на долгую ночь.

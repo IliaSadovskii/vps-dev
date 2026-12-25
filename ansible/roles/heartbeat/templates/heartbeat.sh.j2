@@ -12,37 +12,47 @@ set -uo pipefail
 # поэтому файл со скриптом читает только root.
 URL="{{ heartbeat_ntfy_url }}/{{ ntfy_topic }}"
 
+# Длящаяся беда не повторяется каждый прогон: у каждой своя отметка и своя
+# пауза. Отметка ставится после доставки и снимается, когда беда прошла.
+state_dir={{ heartbeat_state_dir | quote }}
+mkdir -p "$state_dir"
+
+recently() { # recently ОТМЕТКА ЧАСОВ — об этом уже сказано за последние ЧАСОВ
+    [ -n "$(find "$state_dir/$1" -mmin "-$(($2 * 60))" 2>/dev/null)" ]
+}
+
 problems=""
+marks=()
+problem() { # problem ОТМЕТКА ЧАСОВ ТЕКСТ
+    recently "$1" "$2" && return
+    problems="${problems}$3; "
+    marks+=("$1")
+}
+
+ok() { # ok ОТМЕТКА — беды нет
+    rm -f "$state_dir/$1"
+}
 
 free_percent=$(( 100 - $(df --output=pcent / | tail -1 | tr -dc '0-9') ))
 if [ "$free_percent" -lt {{ heartbeat_disk_free_min_percent }} ]; then
-    problems="${problems}на диске осталось ${free_percent}%; "
+    problem root {{ heartbeat_repeat_hours }} "на диске осталось ${free_percent}%"
+else
+    ok root
 fi
-
-# О томе с данными — не каждый проход: освобождать его долго, а убирать решает
-# владелец. Отметка об отправленном ставится после доставки и снимается, когда
-# беды больше нет.
-state_dir={{ heartbeat_state_dir | quote }}
-due_marks=()
-data_problem() { # data_problem ОТМЕТКА ТЕКСТ
-    [ -n "$(find "$state_dir/$1" -mmin -{{ (heartbeat_data_repeat_hours * 60) | int }} 2>/dev/null)" ] && return
-    problems="${problems}$2; "
-    due_marks+=("$state_dir/$1")
-}
 
 {% for mount in heartbeat_data_mounts %}
 {% set mark = mount | replace('/', '_') %}
 # Без проверки монтирования df ответил бы про корень, на котором лежит папка.
 if mountpoint -q {{ mount | quote }}; then
-    rm -f "$state_dir/unmounted{{ mark }}"
+    ok "unmounted{{ mark }}"
     free_percent=$(( 100 - $(df --output=pcent {{ mount | quote }} | tail -1 | tr -dc '0-9') ))
     if [ "$free_percent" -lt {{ heartbeat_data_free_min_percent }} ]; then
-        data_problem "low{{ mark }}" "на томе {{ mount }} осталось ${free_percent}%"
+        problem "low{{ mark }}" {{ heartbeat_data_repeat_hours }} "на томе {{ mount }} осталось ${free_percent}%"
     else
-        rm -f "$state_dir/low{{ mark }}"
+        ok "low{{ mark }}"
     fi
 else
-    data_problem "unmounted{{ mark }}" "том {{ mount }} не смонтирован"
+    problem "unmounted{{ mark }}" {{ heartbeat_data_repeat_hours }} "том {{ mount }} не смонтирован"
 fi
 
 {% endfor %}
@@ -51,40 +61,60 @@ fi
 backup_dir={{ heartbeat_backup_dir | quote }}
 if [ -f "$backup_dir/enabled" ] && [ -z "$(find "$backup_dir/enabled" "$backup_dir/last-success" \
     -mmin -{{ (heartbeat_backup_max_age_hours * 60) | int }} ! -newermt '1 hour' 2>/dev/null)" ]; then
-    data_problem backup "удачной резервной копии нет больше {{ heartbeat_backup_max_age_hours }} ч"
+    problem backup {{ heartbeat_data_repeat_hours }} "удачной резервной копии нет больше {{ heartbeat_backup_max_age_hours }} ч"
 else
-    rm -f "$state_dir/backup"
+    ok backup
 fi
 
 {% for svc in heartbeat_watched_services %}
-systemctl is-active --quiet {{ svc }} || problems="${problems}{{ svc }} не работает; "
-{% endfor %}
-
-[ -f /var/run/reboot-required ] && problems="${problems}нужна перезагрузка; "
-
-# Беды нет — молчим и выходим успешно. Именно этот случай (не отправлять
-# вовсе) отличает присмотр от дозвона healthchecks.io, где пришлось бы
-# отчитываться и в отсутствие проблем.
-if [ -z "$problems" ]; then
-    exit 0
+if systemctl is-active --quiet {{ svc }}; then
+    ok "down-{{ svc }}"
+{% if svc == 'docker' %}
+    ok docker-seen-down
+# Плановый перезапуск — не беда: говорим, если лежит второй прогон подряд.
+# Не удалось записать первый — говорим сразу, иначе промолчали бы навсегда.
+elif [ ! -e "$state_dir/docker-seen-down" ] && touch "$state_dir/docker-seen-down"; then
+    :
+{% endif %}
+else
+    problem "down-{{ svc }}" {{ heartbeat_repeat_hours }} "{{ svc }} не работает"
 fi
 
+{% endfor %}
 # Неудачу отправки НЕ проглатываем. Если сервер ntfy недоступен или тема
 # удалена, служба должна закончиться ошибкой, а не тихо сообщить systemd
 # про success, когда уведомление на самом деле никуда не ушло — иначе беда
 # на машине останется без единого следа где бы то ни было. Причину печатаем
 # сами: код возврата curl человеку в журнале ничего не скажет.
-if ! curl -fsS -m 10 --retry 3 \
-    -H "Title: {{ inventory_hostname }}: есть беда" \
-    -H "Priority: high" \
-    -H "Tags: warning" \
-    -d "$problems" \
-    "$URL" >/dev/null; then
-    echo "уведомление не доставлено: ntfy не принял запрос." >&2
-    echo "Проверь, что тема ещё существует и адрес совпадает с ntfy_topic." >&2
-    exit 1
+failed=0
+send() { # send ЗАГОЛОВОК ПРИОРИТЕТ ЗНАЧОК ТЕКСТ ОТМЕТКА...
+    if ! curl -fsS -m 10 --retry 3 \
+        -H "Title: {{ inventory_hostname }}: $1" \
+        -H "Priority: $2" \
+        -H "Tags: $3" \
+        -d "$4" \
+        "$URL" >/dev/null; then
+        echo "уведомление не доставлено: ntfy не принял запрос." >&2
+        echo "Проверь, что тема ещё существует и адрес совпадает с ntfy_topic." >&2
+        failed=1
+        return
+    fi
+    shift 4
+    touch "${@/#/$state_dir/}"
+}
+
+# Беды нет — молчим. Именно этот случай (не отправлять вовсе) отличает
+# присмотр от дозвона healthchecks.io, где пришлось бы отчитываться
+# и в отсутствие проблем.
+if [ -n "$problems" ]; then
+    send "есть беда" high warning "$problems" "${marks[@]}"
 fi
 
-if [ -n "${due_marks[*]:-}" ]; then
-    mkdir -p "$state_dir" && touch "${due_marks[@]}"
+# Перезагрузка после обновлений — не беда, а спокойное напоминание. Отметка
+# не снимается и после перезагрузки: чаще паузы об этом не говорим никогда.
+if [ -f {{ heartbeat_reboot_file | quote }} ] && ! recently reboot {{ heartbeat_reboot_repeat_hours }}; then
+    send "обновления ждут перезагрузки" default arrows_counterclockwise \
+        "Обновления системы ждут перезагрузки. Не срочно, перезагрузите, когда агенты свободны." reboot
 fi
+
+exit "$failed"
