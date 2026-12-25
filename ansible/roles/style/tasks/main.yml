@@ -56,7 +56,7 @@
     owner: "{{ style_user }}"
     group: "{{ style_user }}"
     mode: '0644'
-  loop: [review, master, executor, reviewer]
+  loop: [review, master, executor, reviewer, card, night]
 
 - name: Как работать — общие правила для любого агента и проекта
   # Здесь только то, что нужно каждой роли независимо от проекта.

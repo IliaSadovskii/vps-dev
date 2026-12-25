@@ -19,6 +19,8 @@ expected = {
     Path({{ json_value(style_work_dir ~ '/review.md') }}): "{{ lookup('ansible.builtin.template', 'work-review.md.j2') | hash('sha256') }}",
     Path({{ json_value(style_work_dir ~ '/executor.md') }}): "{{ lookup('ansible.builtin.template', 'work-executor.md.j2') | hash('sha256') }}",
     Path({{ json_value(style_work_dir ~ '/reviewer.md') }}): "{{ lookup('ansible.builtin.template', 'work-reviewer.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/card.md') }}): "{{ lookup('ansible.builtin.template', 'work-card.md.j2') | hash('sha256') }}",
+    Path({{ json_value(style_work_dir ~ '/night.md') }}): "{{ lookup('ansible.builtin.template', 'work-night.md.j2') | hash('sha256') }}",
 {% if style_claude_agents is defined and not (style_claude_agents.skipped | default(false)) %}
     Path({{ json_value(style_claude_agents_dir ~ '/reviewer.md') }}): "{{ lookup('ansible.builtin.template', 'agent-reviewer.md.j2') | hash('sha256') }}",
 {% endif %}
