@@ -9,7 +9,7 @@
   vps-dev-backup run               сделать копию сейчас
   vps-dev-backup plan              что вошло бы в копию, ничего не делая
   vps-dev-backup restore ПУТЬ… [--to КАТАЛОГ] [--snapshot ID]
-  vps-dev-backup accept            копия похудела законно: принять новые размеры
+  vps-dev-backup accept            данные опустели или исчезли законно: принять новые размеры
   vps-dev-backup restic …          restic с адресом и ключами этой машины
 
 Живые каталоги restic читает прямо с места. То, что так скопировать нельзя,
@@ -28,6 +28,11 @@
 возврата ненулевой и уходит уведомление. Снимок рождается с меткой неудачного
 и получает метку хорошего последним действием: неполный не вытесняет хорошие
 по срокам, не попадает в restore по умолчанию и живёт несколько дней.
+
+Данных стало вдвое меньше — копия удачная, один раз приходит спокойное
+сообщение, и новый размер становится нормой. Осталось меньше десятой доли или
+база обязательного проекта исчезла — снимок неудачный, тревога каждую ночь,
+пока данные не вернутся или их не примут командой accept.
 """
 
 import argparse
@@ -59,6 +64,7 @@ SQLITE_MAGIC = b"SQLite format 3\0"
 SQLITE_TAILS = ("-wal", "-shm", "-journal")
 POSTGRES_IMAGE = re.compile(r"(^|/)(postgres|postgis|pgvector)[^/]*$")
 GIB = 1 << 30
+EMPTIED = 0.1        # осталась меньшая доля прошлого размера — данные пропали, а не почищены
 
 
 class Fail(Exception):
@@ -180,6 +186,7 @@ class Backup:
         self.problems = {}      # чего в снимке не хватает → сколько раз
         self.warnings = {}      # скопировано, но не так, как задумано: сказать и считать удачей
         self.sizes = {}         # часть копии → байт
+        self.shrunk = []        # что уменьшилось, но не опустело: сказать один раз
         self.roots = {}         # (устройство, inode) → каталог из настроек
         self.doubles = []       # те же каталоги под вторым путём (bind)
         self.repos = {}         # каталог с .git → общий каталог git
@@ -671,14 +678,16 @@ class Backup:
                 if name.endswith(".dump"):
                     with open(place / name, "rb") as dump:
                         self.docker("exec", "-i", container, "pg_restore", "--list", stdin=dump)
+                if project in self.c["postgres_required_projects"]:
+                    # Схема весит как небольшая база: с нею опустевшую от почищенной не отличить.
+                    schema = len(self.docker("exec", container, *command, "-s")) if name.endswith(".dump") else 0
+                    self.sizes[f"db:{project}:data:{label}/{name}"] = (place / name).stat().st_size - schema
             except subprocess.CalledProcessError as error:
                 if not self.running(container):
                     log(f"· {label}: база погашена во время копии")
                     shutil.rmtree(place)
                     return False
                 self.problem("базы проектов", f"{label}/{name}: {reason(error)}")
-            if project in self.c["postgres_required_projects"]:
-                self.sizes[f"db:{project}:dump:{label}/{name}"] = (place / name).stat().st_size
         return True
 
     # --- Порядок шагов --------------------------------------------------------
@@ -814,30 +823,42 @@ class Backup:
                 self.problem("базы проектов", f"{name}: базу подняли, пока копировался её том")
 
     def compare_sizes(self):
-        """Похудело — скорее всего, данные пропали. Сравниваем с прошлой удачной
-        ночью: тревога повторяется, пока размер не вернётся или его не примут."""
-        file = self.state / "sizes.json"
+        """Сравнить с прошлой удачной ночью и вернуть размеры для следующей. Опустело
+        или исчезло — тревога, пока размер не вернётся или его не примут."""
         try:
-            before = json.loads(file.read_text(encoding="utf-8"))
+            before = json.loads((self.state / "sizes.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             before = {}
-        # «db:проект:dump:» и «db:проект:volume:» — сравнимы только с такими же.
+        # «db:проект:data:» и «db:проект:volume:» — сравнимы только с такими же.
         kinds = {name.rsplit(":", 1)[0] for name in self.sizes if name.startswith("db:")}
         kept = {}
         for name, was in before.items():
-            if name not in self.sizes and name.startswith("db:") and name.rsplit(":", 1)[0] not in kinds:
-                if name.split(":")[1] in self.c["postgres_required_projects"]:
-                    kept[name] = was
-                continue
+            if name not in self.sizes and name.startswith("db:"):
+                if name.rsplit(":", 1)[0] not in kinds:
+                    if name.split(":")[1] in self.c["postgres_required_projects"]:
+                        kept[name] = was
+                    continue
+                if "базы проектов" in self.problems:
+                    continue  # не снялась, а не исчезла: об этом уже сказано
             size = self.sizes.get(name, 0)
-            drop = 0 if name.startswith("db:") else self.c["min_size_drop_mb"] << 20
-            if size < was * self.c["min_size_ratio"] and was - size > drop:
+            if size < was * EMPTIED:
                 self.problem("копия слишком маленькая", f"{name}: было {was}, стало {size}. "
                              "Так и должно быть — sudo vps-dev-backup accept")
+            elif size < was * self.c["min_size_ratio"] and was - size > self.c["min_size_drop_mb"] << 20:
+                was_mb, size_mb = (f"{value / (1 << 20):.1f}".replace(".", ",") for value in (was, size))
+                self.shrunk.append(f"{self.title(name)} — было {was_mb} МБ, стало {size_mb} МБ")
         if sum(self.sizes.values()) < self.c["min_total_mb"] << 20:
             self.problem("копия слишком маленькая", f"всего {sum(self.sizes.values())} байт")
-        if not self.problems:
-            file.write_text(json.dumps(kept | self.sizes), encoding="utf-8")
+        return kept | self.sizes
+
+    def title(self, name):
+        """Часть копии словами владельца."""
+        if not name.startswith("db:"):
+            return {"files": "файлы", "sqlite": "базы sqlite"}[name]
+        _, project, kind, place = name.split(":", 3)
+        if kind == "volume":
+            return f"база проекта {project}"
+        return f"база {place.rsplit('/', 1)[-1].removesuffix('.dump')} проекта {project}"
 
     def clean_repository(self):
         """Сроки хранения — каждую ночь, освобождение места и проверка — раз в неделю."""
@@ -879,12 +900,18 @@ class Backup:
         started_restic = time.monotonic()
         snapshot = self.snapshot()
         log(f"  restic: {time.monotonic() - started_restic:.0f} с")
-        self.compare_sizes()
+        sizes = self.compare_sizes()
         if not self.problems and self.restic("tag", "--quiet", "--set", TAG, snapshot,
                                              stdout=subprocess.DEVNULL).returncode:
             self.problem("restic", "метка хорошего снимка не поставилась")
         self.timed("хранение и проверка", self.clean_repository)
         if not self.problems:
+            if self.shrunk:
+                text = "стало меньше данных: " + "; ".join(self.shrunk)
+                log(f"· {text}")
+                notify(self.c, f"{text}. Копия сделана. Если вы сами чистили, ничего не делайте. "
+                       "Если нет — прежние данные есть в копиях за прошлые ночи.", calm=True)
+            (self.state / "sizes.json").write_text(json.dumps(sizes), encoding="utf-8")
             (self.state / "last-success").touch()
             log(f"✔ Копия готова за {(time.monotonic() - started) / 60:.1f} мин")
         if said := self.problems | self.warnings:
@@ -898,7 +925,7 @@ class Backup:
 
 # ═══ Команды ═════════════════════════════════════════════════════════════
 
-def notify(config, text):
+def notify(config, text, calm=False):
     url = read_env(config["notify_file"]).get("BACKUP_NTFY_URL")
     if not url:
         log("⚠ уведомлять некуда: адрес ntfy не задан")
@@ -906,7 +933,7 @@ def notify(config, text):
     # Заголовки HTTP — латиница, поэтому кириллица идёт в теле.
     request = urllib.request.Request(
         url, data=f"{config['host']}: резервная копия — {text}".encode(),
-        headers={"Title": f"{config['host']}: backup", "Priority": "high", "Tags": "warning"})
+        headers={"Title": f"{config['host']}: backup"} | ({} if calm else {"Priority": "high", "Tags": "warning"}))
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=10):
