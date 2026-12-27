@@ -64,6 +64,14 @@ SQLITE_MAGIC = b"SQLite format 3\0"
 SQLITE_TAILS = ("-wal", "-shm", "-journal")
 POSTGRES_IMAGE = re.compile(r"(^|/)(postgres|postgis|pgvector)[^/]*$")
 GIB = 1 << 30
+# Байты самих строк в дампе. Размер файла не годится: схема и служебные записи
+# о таблицах остаются и у опустевшей базы. Без последней строки дампа — ошибка.
+DUMP_ROWS = r"""pg_restore -a -f - | awk '
+/^\\\.$/ { rows = 0 }
+rows { size += length($0) + 1 }
+/^COPY .* FROM stdin;$/ { rows = 1 }
+/^-- PostgreSQL database dump complete/ { done = 1 }
+END { if (!done) exit 1; printf "%.0f", size }'"""
 EMPTIED = 0.1        # осталась меньшая доля прошлого размера — данные пропали, а не почищены
 
 
@@ -679,9 +687,11 @@ class Backup:
                     with open(place / name, "rb") as dump:
                         self.docker("exec", "-i", container, "pg_restore", "--list", stdin=dump)
                 if project in self.c["postgres_required_projects"]:
-                    # Схема весит как небольшая база: с нею опустевшую от почищенной не отличить.
-                    schema = len(self.docker("exec", container, *command, "-s")) if name.endswith(".dump") else 0
-                    self.sizes[f"db:{project}:data:{label}/{name}"] = (place / name).stat().st_size - schema
+                    size = (place / name).stat().st_size
+                    if name.endswith(".dump"):
+                        with open(place / name, "rb") as dump:
+                            size = int(self.docker("exec", "-i", container, "sh", "-c", DUMP_ROWS, stdin=dump))
+                    self.sizes[f"db:{project}:data:{label}/{name}"] = size
             except subprocess.CalledProcessError as error:
                 if not self.running(container):
                     log(f"· {label}: база погашена во время копии")
@@ -835,7 +845,9 @@ class Backup:
         for name, was in before.items():
             if name not in self.sizes and name.startswith("db:"):
                 if name.rsplit(":", 1)[0] not in kinds:
-                    if name.split(":")[1] in self.c["postgres_required_projects"]:
+                    # «dump» — прежний счёт вместе со схемой, больше не нужен.
+                    _, project, kind, _ = name.split(":", 3)
+                    if project in self.c["postgres_required_projects"] and kind != "dump":
                         kept[name] = was
                     continue
                 if "базы проектов" in self.problems:
@@ -906,12 +918,14 @@ class Backup:
             self.problem("restic", "метка хорошего снимка не поставилась")
         self.timed("хранение и проверка", self.clean_repository)
         if not self.problems:
+            told = True
             if self.shrunk:
                 text = "стало меньше данных: " + "; ".join(self.shrunk)
                 log(f"· {text}")
-                notify(self.c, f"{text}. Копия сделана. Если вы сами чистили, ничего не делайте. "
-                       "Если нет — прежние данные есть в копиях за прошлые ночи.", calm=True)
-            (self.state / "sizes.json").write_text(json.dumps(sizes), encoding="utf-8")
+                told = notify(self.c, f"{text}. Копия сделана. Если вы сами чистили, ничего не делайте. "
+                              "Если нет — прежние данные есть в копиях за прошлые ночи.", calm=True)
+            if told:  # иначе сравним с прежним размером и скажем следующей ночью
+                (self.state / "sizes.json").write_text(json.dumps(sizes), encoding="utf-8")
             (self.state / "last-success").touch()
             log(f"✔ Копия готова за {(time.monotonic() - started) / 60:.1f} мин")
         if said := self.problems | self.warnings:
@@ -926,10 +940,11 @@ class Backup:
 # ═══ Команды ═════════════════════════════════════════════════════════════
 
 def notify(config, text, calm=False):
+    """Отправить и вернуть, доставлено ли."""
     url = read_env(config["notify_file"]).get("BACKUP_NTFY_URL")
     if not url:
         log("⚠ уведомлять некуда: адрес ntfy не задан")
-        return
+        return False
     # Заголовки HTTP — латиница, поэтому кириллица идёт в теле.
     request = urllib.request.Request(
         url, data=f"{config['host']}: резервная копия — {text}".encode(),
@@ -937,10 +952,11 @@ def notify(config, text, calm=False):
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=10):
-                return
+                return True
         except OSError:
             time.sleep(attempt * 5)
     log("⚠ уведомление не доставлено")
+    return False
 
 
 def lock(config):

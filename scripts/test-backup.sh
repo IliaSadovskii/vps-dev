@@ -54,7 +54,7 @@ chmod +x "$tmp/restic"
 mkdir -p "$tmp/bin" "$tmp/home/app" "$tmp/projects" "$tmp/state"
 chmod 750 "$tmp/home/app"
 # Два проекта: у first база остановлена (есть только том), second отдаёт дамп
-# из файла dump, схему — из файла schema. Нет файла dump — баз нет вовсе, есть
+# из файла dump, сразу текстом pg_restore. Нет файла dump — баз нет вовсе, есть
 # dropped — у second пропала база app.
 mkdir -p "$tmp/volume/base"
 echo 18 > "$tmp/volume/PG_VERSION"
@@ -71,12 +71,13 @@ case "\$*" in
     inspect*) echo true ;;
     *POSTGRES_USER*) printf user ;;
     *psql*) if [ -f "$tmp/dropped" ]; then printf 'other\t100\n'; else printf 'app\t100\n'; fi ;;
-    *pg_dump\ *\ -s*) cat "$tmp/schema" ;;
+    *pg_restore\ -a*) shift 3; exec "\$@" ;;
     *pg_dump\ *) cat "$tmp/dump" ;;
     *pg_dumpall*) echo roles ;;
 esac
 EOF
-chmod +x "$tmp/bin/docker"
+printf '#!/bin/sh\nexec cat\n' > "$tmp/bin/pg_restore"
+chmod +x "$tmp/bin/docker" "$tmp/bin/pg_restore"
 
 python3 -I - "$tmp" <<'EOF' &
 import http.server, sys
@@ -302,14 +303,21 @@ fi
 if [ "$part" = required ]; then
 # Одна обязательная база остановлена и копируется томом — вторую это не прячет.
 setting postgres_required_projects '["first", "second"]'
-head -c 300000 /dev/urandom > "$tmp/schema"
-dump() { { cat "$tmp/schema"; head -c "$1" /dev/urandom; } > "$tmp/dump"; } # dump <байт данных>
-dump 900000
+dump() { # dump <байт данных>: три таблицы, у каждой служебная запись с длинным списком столбцов
+    local table
+    for table in a b c; do
+        printf -- '-- Data for Name: %s; Type: TABLE DATA\n\nCOPY public.%s (%0500d) FROM stdin;\n' "$table" "$table" 0
+        head -c "$(($1 / 300 * 99))" /dev/zero | tr '\0' x | fold -w 99
+        printf '\n\\.\n\n'
+    done > "$tmp/dump"
+    echo '-- PostgreSQL database dump complete' >> "$tmp/dump"
+}
+dump 9000
 echo good > "$tmp/home/app/note"
 backup run > "$tmp/log" 2>&1 || { fail "копия с остановленной базой не проходит"; cat "$tmp/log"; }
 grep -q "$tmp/volume/base/1" < <(restic_real ls latest) || fail "тома остановленной базы нет в снимке"
 hold=$(restic_real snapshots --json --tag vps-dev-backup | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[-1]["id"])')
-dump 30000
+dump 0
 echo bad > "$tmp/home/app/note"
 broken "дамп опустел" "слишком маленькая"
 broken "дамп пуст и на следующую ночь" "слишком маленькая"
@@ -334,7 +342,11 @@ dump 2000000
 echo forget > "$tmp/restic-broken"
 broken "база почищена, а хранилище сломано" "high.*старых снимков"
 rm "$tmp/restic-broken"
-good "база почищена" 1
+url=$(cat "$tmp/notify.env")
+echo "BACKUP_NTFY_URL=http://127.0.0.1:1/topic-secret" > "$tmp/notify.env"
+good "база почищена, ntfy недоступен" 0
+echo "$url" > "$tmp/notify.env"
+good "база почищена, ntfy снова доступен" 1
 grep -q "None.*база app проекта second — было 5,7 МБ, стало 1,9 МБ" "$tmp/sent" || { fail "база почищена: не то сообщение"; cat "$tmp/sent"; }
 good "почищенная база на следующую ночь" 0
 dump 960000
