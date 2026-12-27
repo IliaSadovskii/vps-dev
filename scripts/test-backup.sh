@@ -4,7 +4,8 @@
 #      и вне репозитория, и внутри него: без живых -wal и -shm рядом;
 #   2. сбой любого шага — ненулевой код и уведомление без имён и секретов;
 #      в том числе пустой дамп одной обязательной базы и пустое хранилище,
-#      а неудачный снимок не подменяет и не вытесняет хорошие;
+#      а неудачный снимок не подменяет и не вытесняет хорошие; почищенная
+#      база — одно спокойное сообщение и удачная копия;
 #   3. без заполненного backup.env роль не включает расписание.
 # Хранилище restic — временный каталог, docker и ntfy поддельные, root не нужен.
 # Без аргументов — все части разом, каждая в своём каталоге; с именем — одна.
@@ -53,7 +54,8 @@ chmod +x "$tmp/restic"
 mkdir -p "$tmp/bin" "$tmp/home/app" "$tmp/projects" "$tmp/state"
 chmod 750 "$tmp/home/app"
 # Два проекта: у first база остановлена (есть только том), second отдаёт дамп
-# из файла dump. Нет файла dump — баз нет вовсе.
+# из файла dump, сразу текстом pg_restore. Нет файла dump — баз нет вовсе, есть
+# dropped — у second пропала база app.
 mkdir -p "$tmp/volume/base"
 echo 18 > "$tmp/volume/PG_VERSION"
 head -c 3000000 /dev/urandom > "$tmp/volume/base/1"
@@ -68,12 +70,14 @@ case "\$*" in
     volume*) printf 'first_db\t$tmp/volume\tfirst\n' ;;
     inspect*) echo true ;;
     *POSTGRES_USER*) printf user ;;
-    *psql*) printf 'app\t100\n' ;;
+    *psql*) if [ -f "$tmp/dropped" ]; then printf 'other\t100\n'; else printf 'app\t100\n'; fi ;;
+    *pg_restore\ -a*) shift 3; exec "\$@" ;;
     *pg_dump\ *) cat "$tmp/dump" ;;
     *pg_dumpall*) echo roles ;;
 esac
 EOF
-chmod +x "$tmp/bin/docker"
+printf '#!/bin/sh\nexec cat\n' > "$tmp/bin/pg_restore"
+chmod +x "$tmp/bin/docker" "$tmp/bin/pg_restore"
 
 python3 -I - "$tmp" <<'EOF' &
 import http.server, sys
@@ -82,7 +86,7 @@ class Ntfy(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         with open(f"{tmp}/sent", "a", encoding="utf-8") as file:
-            file.write(f"{self.headers['Title']} {body}\n")
+            file.write(f"{self.headers['Title']} {self.headers['Priority']} {body}\n")
         self.send_response(200)
         self.end_headers()
     def log_message(self, *args):
@@ -237,6 +241,7 @@ fi
 
 # ═══ 2. Сбой любого шага ══════════════════════════════════════════════
 if [ "$part" = sources ]; then
+head -c 1000000 /dev/urandom > "$tmp/home/app/files"  # починка репозитория не должна выглядеть пропажей файлов
 python3 -I -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("create table a(n)")' "$tmp/home/app/base"
 setting exclude "[\"$tmp/state\"]"
 broken "рабочая часть исключена" "снимок неполный"
@@ -298,12 +303,21 @@ fi
 if [ "$part" = required ]; then
 # Одна обязательная база остановлена и копируется томом — вторую это не прячет.
 setting postgres_required_projects '["first", "second"]'
-head -c 80000 /dev/urandom > "$tmp/dump"
+dump() { # dump <байт данных>: три таблицы, у каждой служебная запись с длинным списком столбцов
+    local table
+    for table in a b c; do
+        printf -- '-- Data for Name: %s; Type: TABLE DATA\n\nCOPY public.%s (%0500d) FROM stdin;\n' "$table" "$table" 0
+        head -c "$(($1 * 33 / 100))" /dev/zero | tr '\0' x | fold -w 99
+        printf '\n\\.\n\n'
+    done > "$tmp/dump"
+    echo '-- PostgreSQL database dump complete' >> "$tmp/dump"
+}
+dump 9000
 echo good > "$tmp/home/app/note"
 backup run > "$tmp/log" 2>&1 || { fail "копия с остановленной базой не проходит"; cat "$tmp/log"; }
 grep -q "$tmp/volume/base/1" < <(restic_real ls latest) || fail "тома остановленной базы нет в снимке"
 hold=$(restic_real snapshots --json --tag vps-dev-backup | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[-1]["id"])')
-echo > "$tmp/dump"
+dump 0
 echo bad > "$tmp/home/app/note"
 broken "дамп опустел" "слишком маленькая"
 broken "дамп пуст и на следующую ночь" "слишком маленькая"
@@ -312,7 +326,35 @@ backup restore "$tmp/home/app/note" --to "$tmp/note" >/dev/null 2>&1 || true
 restic_real cat snapshot "$hold" >/dev/null 2>&1 || fail "неудачный снимок вытеснил хороший"
 backup accept >/dev/null
 backup run > "$tmp/log" 2>&1 || { fail "принятый размер не принят"; cat "$tmp/log"; }
-rm "$tmp/dump"
+
+good() { # good <что случилось> <сколько сообщений>
+    : > "$tmp/sent"
+    rm -f "$tmp/state/last-success"
+    backup run > "$tmp/log" 2>&1 || { fail "$1: копия неудачная"; cat "$tmp/log"; }
+    [ -e "$tmp/state/last-success" ] || fail "$1: не отмечена удачной"
+    [ "$(wc -l < "$tmp/sent")" -eq "$2" ] || { fail "$1: сообщений не $2"; cat "$tmp/sent"; }
+    restic_real snapshots --json | python3 -I -c 'import json, sys; sys.exit(json.load(sys.stdin)[-1]["tags"] != ["vps-dev-backup"])' ||
+        fail "$1: снимок помечен неудачным"
+}
+dump 6000000
+good "база выросла" 0
+dump 2000000
+echo forget > "$tmp/restic-broken"
+broken "база почищена, а хранилище сломано" "high.*старых снимков"
+rm "$tmp/restic-broken"
+url=$(cat "$tmp/notify.env")
+echo "BACKUP_NTFY_URL=http://127.0.0.1:1/topic-secret" > "$tmp/notify.env"
+good "база почищена, ntfy недоступен" 0
+echo "$url" > "$tmp/notify.env"
+good "база почищена, ntfy снова доступен" 1
+grep -q "None.*база app проекта second — было 5,7 МБ, стало 1,9 МБ" "$tmp/sent" || { fail "база почищена: не то сообщение"; cat "$tmp/sent"; }
+good "почищенная база на следующую ночь" 0
+dump 960000
+good "потеря меньше порога" 0
+touch "$tmp/dropped"
+broken "база исчезла" "high.*слишком маленькая"
+broken "базы нет и на следующую ночь" "high.*слишком маленькая"
+rm "$tmp/dropped" "$tmp/dump"
 setting postgres_required_projects '[]'
 
 mv "$tmp/repo" "$tmp/repo-away"; mkdir "$tmp/repo"
