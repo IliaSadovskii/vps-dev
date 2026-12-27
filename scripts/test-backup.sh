@@ -307,7 +307,7 @@ dump() { # dump <байт данных>: три таблицы, у каждой 
     local table
     for table in a b c; do
         printf -- '-- Data for Name: %s; Type: TABLE DATA\n\nCOPY public.%s (%0500d) FROM stdin;\n' "$table" "$table" 0
-        head -c "$(($1 / 300 * 99))" /dev/zero | tr '\0' x | fold -w 99
+        head -c "$(($1 * 33 / 100))" /dev/zero | tr '\0' x | fold -w 99
         printf '\n\\.\n\n'
     done > "$tmp/dump"
     echo '-- PostgreSQL database dump complete' >> "$tmp/dump"
